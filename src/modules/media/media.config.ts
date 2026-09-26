@@ -18,10 +18,14 @@ export class MediaConfigService {
 
   /**
    * Returns the selected image provider name.
-   * Defaults to 'mock' if not configured.
+   * Defaults to 'google' if not configured. ILLUSTRATION_PROVIDER is canonical.
    */
   getImageProvider(): string {
-    return this.configService.get<string>('IMAGE_PROVIDER') ?? 'mock';
+    return (
+      this.configService.get<string>('ILLUSTRATION_PROVIDER') ??
+      this.configService.get<string>('IMAGE_PROVIDER') ??
+      'google'
+    );
   }
 
   /**
@@ -30,5 +34,36 @@ export class MediaConfigService {
    */
   getGoogleApiKey(): string | undefined {
     return this.configService.get<string>('GOOGLE_API_KEY');
+  }
+
+  getIllustrationsBucket(): string {
+    return (
+      this.configService.get<string>('ILLUSTRATIONS_BUCKET') ?? 'story-images'
+    );
+  }
+
+  getIllustrationUploadUrl(): string {
+    const supabaseUrl = this.configService.getOrThrow<string>('SUPABASE_URL').replace(/\/$/, '');
+    return `${supabaseUrl}/functions/v1/vps-upload-illustration`;
+  }
+
+  getIllustrationUploadSecret(): string | undefined {
+    return this.configService.get<string>('VPS_ILLUSTRATION_UPLOAD_SECRET');
+  }
+
+  getAudioBucket(): string {
+    return this.configService.get<string>('AUDIO_BUCKET') ?? 'story-audio';
+  }
+
+  getAvatarsBucket(): string {
+    return this.configService.get<string>('AVATARS_BUCKET') ?? 'avatars';
+  }
+
+  getCoversBucket(): string {
+    return this.configService.get<string>('COVERS_BUCKET') ?? 'covers';
+  }
+
+  getExportsBucket(): string {
+    return this.configService.get<string>('EXPORTS_BUCKET') ?? 'story-pdfs';
   }
 }

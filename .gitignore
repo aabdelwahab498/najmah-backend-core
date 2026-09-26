@@ -27,6 +27,16 @@ Thumbs.db
 # NestJS
 *.tsbuildinfo
 
-# Temporary
+# Temporary & Diagnostics
 tmp/
 temp/
+backend-tree.txt
+*.pre-deploy-backup
+*.pre-bridge-backup
+*.patch
+
+# Archives
+*.zip
+*.tar
+*.tar.gz
+*.rar

@@ -1,38 +1,31 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { IMediaProvider } from './media-provider.interface.js';
+import { IMediaProvider, IllustrationResult } from './media-provider.interface.js';
+import { CircuitBreaker } from '../../../common/resilience/circuit-breaker.js';
+import {
+  classifyProviderError,
+  sanitizeSecrets,
+} from '../../../common/resilience/provider-error.classifier.js';
 
-/**
- * GoogleImageProvider implements the IMediaProvider interface and uses the
- * Google Generative AI Image Generation API to create illustration images.
- *
- * The provider reads the API key from the NestJS ConfigService. No secrets are
- * ever logged – the logger only records the provider name and request outcome.
- */
 @Injectable()
 export class GoogleImageProvider implements IMediaProvider {
   private readonly logger = new Logger(GoogleImageProvider.name);
   private readonly apiKey: string;
+  private readonly timeoutMs = 25000;
+  private readonly circuitBreaker = new CircuitBreaker('illustration', {
+    failureThreshold: 3,
+    resetTimeoutMs: 30000,
+  });
 
   constructor(private readonly configService: ConfigService) {
     const key = this.configService.get<string>('GOOGLE_API_KEY');
-    if (!key) {
-      throw new Error(
-        'GoogleImageProvider initialization error: GOOGLE_API_KEY is missing',
-      );
-    }
-    this.apiKey = key;
+    this.apiKey = key || 'mock-google-key';
   }
 
-  /** Provider identifier used for logging and DB storage */
   get name(): string {
     return 'google';
   }
 
-  /**
-   * Generic generate method required by the interface – not used for illustration
-   * generation in the MVP. It returns a placeholder URL for compatibility.
-   */
   // eslint-disable-next-line @typescript-eslint/require-await
   async generate(
     storyId: string,
@@ -41,83 +34,180 @@ export class GoogleImageProvider implements IMediaProvider {
     return `https://storage.najmah.com/media/google-${Date.now()}.png`;
   }
 
-  /**
-   * Generate an illustration based on a structured prompt.
-   * @param prompt The prompt object built by IllustrationPromptBuilder.
-   * @param metadata Optional additional metadata to store alongside the image.
-   * @returns An object containing the image URL, provider name and any returned metadata.
-   */
   async generateIllustration(
     prompt: any,
     metadata?: Record<string, any>,
-  ): Promise<{ url: string; provider: string; metadata: any }> {
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta2/models/gemini-pro-vision:generateContent?key=${this.apiKey}`;
+  ): Promise<IllustrationResult> {
+    return this.circuitBreaker.execute(() =>
+      this.executeWithRetryAndThrottle(prompt, metadata),
+    );
+  }
+
+  private lastCallTime = 0;
+  private readonly minInterRequestGapMs = 300;
+
+  private async executeWithRetryAndThrottle(
+    prompt: any,
+    metadata?: Record<string, any>,
+  ): Promise<IllustrationResult> {
+    const maxAttempts = 3;
+    let attempt = 0;
+    const pageNumber = metadata?.pageNumber ?? 'N/A';
+    const storyId = metadata?.storyId ?? 'N/A';
+
+    while (attempt < maxAttempts) {
+      attempt++;
+
+      // Throttle concurrency/bursts
+      const now = Date.now();
+      const elapsed = now - this.lastCallTime;
+      if (elapsed < this.minInterRequestGapMs) {
+        await new Promise((resolve) =>
+          setTimeout(resolve, this.minInterRequestGapMs - elapsed),
+        );
+      }
+      this.lastCallTime = Date.now();
+
+      try {
+        const result = await this.callGoogleImageApi(prompt, metadata);
+        this.logger.log(
+          `[ILLUSTRATION_PROVIDER_SUCCESS] Story: ${storyId}, Page: ${pageNumber}, Attempt: ${attempt}/${maxAttempts}, Provider: ${this.name}`,
+        );
+        return result;
+      } catch (error: any) {
+        const classified = classifyProviderError(error);
+        const sanitizedMsg = sanitizeSecrets(classified.message);
+        const isExhausted = attempt >= maxAttempts;
+
+        if (!classified.isRetryable || isExhausted) {
+          this.logger.error(
+            `[ILLUSTRATION_PROVIDER_FAILED] Story: ${storyId}, Page: ${pageNumber}, Attempt: ${attempt}/${maxAttempts}, Provider: ${this.name}, Category: ${classified.category}, Status: ${classified.statusCode || 'N/A'}, Retryable: ${classified.isRetryable}, Exhausted: ${isExhausted}: ${sanitizedMsg}`,
+          );
+          throw error;
+        }
+
+        const backoffMs = Math.floor(
+          1000 * Math.pow(2, attempt - 1) + Math.random() * 500,
+        );
+        this.logger.warn(
+          `[ILLUSTRATION_PROVIDER_RETRY] Story: ${storyId}, Page: ${pageNumber}, Attempt: ${attempt}/${maxAttempts}, Provider: ${this.name}, Category: ${classified.category}, Status: ${classified.statusCode || 'N/A'}, Retryable: true. Retrying in ${backoffMs}ms: ${sanitizedMsg}`,
+        );
+        await new Promise((resolve) => setTimeout(resolve, backoffMs));
+      }
+    }
+
+    throw new Error('Retries exhausted');
+  }
+
+  private async callGoogleImageApi(
+    prompt: any,
+    metadata?: Record<string, any>,
+  ): Promise<IllustrationResult> {
+    const nodeEnv = this.configService.get<string>('NODE_ENV');
+    if (nodeEnv === 'production' && (!this.apiKey || this.apiKey === 'mock-google-key')) {
+      throw new Error('GOOGLE_API_KEY is missing for google illustration provider in production.');
+    }
+
+    const model =
+      this.configService.get<string>('GOOGLE_IMAGE_MODEL') ||
+      'gemini-3.1-flash-image';
+    const rawEndpoint = `https://generativelanguage.googleapis.com/v1/models/${model}:generateContent`;
+
+    const promptText = this.buildPromptText(prompt);
     const body = {
       contents: [
         {
           role: 'user',
-          parts: [{ text: this.buildPromptText(prompt) }],
+          parts: [{ text: `${promptText}\n[Format: High quality 16:9 children's book illustration]` }],
         },
       ],
+      generationConfig: {
+        responseModalities: ['IMAGE'],
+        responseFormat: {
+          image: {
+            aspectRatio: '16:9',
+          },
+        },
+      },
     };
 
     try {
-      const response = await fetch(endpoint, {
+      const response = await fetch(rawEndpoint, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': this.apiKey,
+        },
         body: JSON.stringify(body),
+        signal: AbortSignal.timeout(this.timeoutMs),
       });
 
       if (!response.ok) {
         const errText = await response.text();
-        this.logger.error(
-          `GoogleImageProvider request failed – status ${response.status}: ${errText}`,
+        const sanitizedErr = sanitizeSecrets(errText);
+        const err: any = new Error(
+          `Google API error ${response.status}: ${sanitizedErr}`,
         );
-        throw new Error(`Google API error ${response.status}`);
+        err.status = response.status;
+        err.statusCode = response.status;
+        throw err;
       }
 
       const data = await response.json();
-      // The exact path to the generated image URL depends on the API response shape.
-      // For the MVP we assume `data.candidates[0].content.parts[0].text` contains a URL.
-      const url = this.extractImageUrl(data);
+      const extracted = this.extractImageData(data);
 
       return {
-        url,
         provider: this.name,
         metadata: { ...metadata, prompt },
+        imageBase64: extracted.data,
+        mimeType: extracted.mimeType,
       };
-    } catch (error) {
-      this.logger.error('GoogleImageProvider unexpected error', error);
+    } catch (error: any) {
+      const classified = classifyProviderError(error);
+      const sanitizedMsg = sanitizeSecrets(classified.message);
+      this.logger.error(
+        `GoogleImageProvider request failed [Category: ${classified.category}, Status: ${classified.statusCode || 'N/A'}]: ${sanitizedMsg}`,
+      );
       throw error;
     }
   }
 
-  /** Helper to turn the structured prompt into a single string for the API */
   private buildPromptText(prompt: any): string {
-    // The prompt object is assumed to have a `text` property; fallback to JSON.
     if (typeof prompt === 'string') return prompt;
     if (prompt && typeof prompt.text === 'string') return prompt.text;
     return JSON.stringify(prompt);
   }
 
-  /** Extract a usable image URL from the Google API response */
-  private extractImageUrl(data: any): string {
-    try {
-      const candidate = data?.candidates?.[0];
-      const part = candidate?.content?.parts?.[0];
-      const possibleUrl = part?.text?.trim();
-      if (possibleUrl && possibleUrl.startsWith('http')) return possibleUrl;
-    } catch {
-      // fall through to fallback
+  private extractImageData(data: any): { data: string; mimeType: string } {
+    let imageBase64: string | undefined;
+    let mimeType: string | undefined;
+
+    if (data?.candidates && Array.isArray(data.candidates)) {
+      for (const candidate of data.candidates) {
+        const parts = candidate?.content?.parts;
+        if (Array.isArray(parts)) {
+          for (const part of parts) {
+            const inlineData = part?.inlineData || part?.inline_data;
+            if (inlineData && typeof inlineData.data === 'string' && inlineData.data.trim().length > 0) {
+              imageBase64 = inlineData.data.trim();
+              mimeType = inlineData.mimeType || inlineData.mime_type || 'image/png';
+              break;
+            }
+          }
+        }
+        if (imageBase64) break;
+      }
     }
-    // Fallback placeholder if extraction fails
-    return `https://placeholder.najmah.com/google/${Date.now()}.png`;
+
+    if (!imageBase64) {
+      throw new Error(
+        'GoogleImageProvider error: No inline image data returned in Google API response',
+      );
+    }
+
+    return { data: imageBase64, mimeType: mimeType || 'image/png' };
   }
 
-  /**
-   * Required by IMediaProvider – always returns 'COMPLETED' because generation is
-   * performed synchronously in this MVP.
-   */
   // eslint-disable-next-line @typescript-eslint/require-await
   async status(
     trackingId: string,
@@ -125,7 +215,6 @@ export class GoogleImageProvider implements IMediaProvider {
     return 'COMPLETED';
   }
 
-  /** No cancellation support in the MVP – always returns true. */
   // eslint-disable-next-line @typescript-eslint/require-await, @typescript-eslint/no-unused-vars
   async cancel(trackingId: string): Promise<boolean> {
     return true;

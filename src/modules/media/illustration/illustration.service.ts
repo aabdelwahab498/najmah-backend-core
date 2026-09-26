@@ -5,6 +5,10 @@ import { MediaConfigService } from '../media.config.js';
 import { SupabaseService } from '../../../supabase/supabase.service.js';
 import { CharacterBibleService } from '../character/character.service.js';
 import { IllustrationProviderFactory } from '../providers/illustration-provider.factory.js';
+import {
+  classifyProviderError,
+  sanitizeSecrets,
+} from '../../../common/resilience/provider-error.classifier.js';
 
 @Injectable()
 export class IllustrationService {
@@ -34,22 +38,27 @@ export class IllustrationService {
     this.logger.log(
       `[ILLUSTRATION:${storyId}] Starting illustration generation pipeline`,
     );
-    const supabase = this.supabaseService.getAdminClient();
+    const supabase = this.supabaseService.getUserClient();
 
     try {
-      // 1. Fetch story pages
-      const { data: story, error: storyError } = await supabase
-        .from('stories')
-        .select('pages')
+      // 1. Fetch story pages from ai_story_history
+      let storyPages: any[] | null = null;
+      const { data: histStory } = await supabase
+        .from('ai_story_history')
+        .select('pages, generated_story')
         .eq('id', storyId)
-        .single();
+        .maybeSingle();
 
-      if (storyError || !story) {
+      if (histStory) {
+        storyPages = histStory.generated_story?.pages || histStory.pages || null;
+      }
+
+      if (!storyPages) {
         throw new Error(`Failed to fetch story ${storyId}`);
       }
 
       // 2. Extract scenes
-      const scenes = this.sceneExtractor.extractScenes(story.pages);
+      const scenes = this.sceneExtractor.extractScenes(storyPages);
       if (scenes.length === 0) {
         this.logger.warn(
           `[ILLUSTRATION:${storyId}] No scenes extracted. Generating generic cover.`,
@@ -69,7 +78,7 @@ export class IllustrationService {
       if (characters.length === 0) {
         characters = await this.characterService.extractAndSeedCharacters(
           storyId,
-          story.pages,
+          storyPages,
         );
       }
 
@@ -78,29 +87,18 @@ export class IllustrationService {
       const regeneratePage = metadata?.regeneratePage as number | undefined;
 
       const totalPages = scenes.length;
-      let completedPages = metadata?.completedPages || 0;
-      let failedPages = metadata?.failedPages || 0;
+      let pages: any[] = Array.isArray(metadata?.pages) ? [...metadata.pages] : [];
 
-      // Setup the base pages array
-      let pages = [];
       if (retryFailedOnly) {
-        // Filter out any pages that we will retry, keeping only the ones we won't retry
-        pages = (metadata?.pages || []).filter(
-          (p: any) => p.status === 'COMPLETED',
-        );
-        completedPages = pages.length; // Only successfully completed pages carry over
-        failedPages = 0; // We are about to retry the rest
+        // Keep only successfully completed pages
+        pages = pages.filter((p: any) => p.status === 'COMPLETED' && p.imageUrl);
       } else if (regeneratePage !== undefined) {
         // Keep all existing pages except the one we are regenerating
-        pages = (metadata?.pages || []).filter(
-          (p: any) => p.pageNumber !== regeneratePage,
-        );
-        // Recalculate stats
-        completedPages = pages.filter(
-          (p: any) => p.status === 'COMPLETED',
-        ).length;
-        failedPages = pages.filter((p: any) => p.status === 'FAILED').length;
+        pages = pages.filter((p: any) => p.pageNumber !== regeneratePage);
       }
+
+      let completedPages = pages.filter((p: any) => p.status === 'COMPLETED').length;
+      let failedPages = pages.filter((p: any) => p.status === 'FAILED').length;
 
       let currentMetadata = {
         ...metadata,
@@ -126,35 +124,133 @@ export class IllustrationService {
           continue;
         }
 
-        // Skip if retrying and this page is already completed
-        if (
-          retryFailedOnly &&
-          pages.some((p: any) => p.pageNumber === scene.pageNumber)
-        ) {
+        // Idempotency: Skip if page already has a successful completed illustration
+        const existingCompleted = pages.find(
+          (p: any) =>
+            p.pageNumber === scene.pageNumber &&
+            p.status === 'COMPLETED' &&
+            p.imageUrl,
+        );
+        if (existingCompleted) {
+          this.logger.log(
+            `[ILLUSTRATION:${storyId}] Page ${scene.pageNumber} already completed with image. Skipping generation.`,
+          );
           continue;
         }
+
+        // Remove any previous failed attempt for this page
+        pages = pages.filter((p: any) => p.pageNumber !== scene.pageNumber);
+
         try {
           const prompt = this.promptBuilder.buildPrompt(scene, characters);
-          const result = await provider.generateIllustration!(prompt, metadata);
+          const pageMetadata = {
+            ...metadata,
+            storyId,
+            pageNumber: scene.pageNumber,
+          };
+          const result = await provider.generateIllustration!(
+            prompt,
+            pageMetadata,
+          );
+
+          let pageImageUrl: string | undefined = result.url;
+
+          if (result.imageBase64) {
+            const buffer = Buffer.from(result.imageBase64, 'base64');
+            if (buffer.length === 0) {
+              throw new Error(
+                `Decoded image buffer is empty (0 bytes) for page ${scene.pageNumber}`,
+              );
+            }
+
+            if (buffer.length > 10_000_000) {
+              throw new Error(
+                `Generated illustration exceeds the 10MB upload limit for page ${scene.pageNumber}`,
+              );
+            }
+            const uploadSecret =
+              this.mediaConfig.getIllustrationUploadSecret();
+
+            if (!uploadSecret) {
+              throw new Error(
+                'VPS_ILLUSTRATION_UPLOAD_SECRET is not configured',
+              );
+            }
+
+            const contentType = result.mimeType || 'image/png';
+
+            const uploadResponse = await fetch(
+              this.mediaConfig.getIllustrationUploadUrl(),
+              {
+                method: 'POST',
+                headers: {
+                  'X-Najmah-Worker-Secret': uploadSecret,
+                  'X-Story-Id': storyId,
+                  'X-Page-Number': String(scene.pageNumber),
+                  'Content-Type': contentType,
+                },
+                body: buffer,
+                signal: AbortSignal.timeout(30000),
+              },
+            );
+
+            const responseText = await uploadResponse.text();
+            let uploadResult: any;
+
+            try {
+              uploadResult = responseText ? JSON.parse(responseText) : {};
+            } catch {
+              throw new Error(
+                `Illustration upload bridge returned invalid JSON (HTTP ${uploadResponse.status})`,
+              );
+            }
+
+            if (!uploadResponse.ok) {
+              throw new Error(
+                `Illustration upload bridge failed (HTTP ${uploadResponse.status}): ${uploadResult?.error || 'unknown error'}`,
+              );
+            }
+
+            if (
+              uploadResult?.ok !== true ||
+              typeof uploadResult?.imageUrl !== 'string' ||
+              !uploadResult.imageUrl.startsWith('http')
+            ) {
+              throw new Error(
+                'Illustration upload bridge returned no valid imageUrl',
+              );
+            }
+
+            pageImageUrl = uploadResult.imageUrl;
+          }
+
+          if (!pageImageUrl) {
+            throw new Error(
+              `No valid image URL produced for page ${scene.pageNumber}`,
+            );
+          }
 
           pages.push({
             pageNumber: scene.pageNumber,
-            imageUrl: result.url,
+            imageUrl: pageImageUrl,
             status: 'COMPLETED',
           });
-          completedPages++;
         } catch (sceneError: any) {
+          const classified = classifyProviderError(sceneError);
+          const sanitizedMsg = sanitizeSecrets(classified.message);
           this.logger.error(
-            `[ILLUSTRATION:${storyId}] Failed to generate page ${scene.pageNumber}`,
-            sceneError,
+            `[ILLUSTRATION:${storyId}] Failed to generate page ${scene.pageNumber} [Category: ${classified.category}, Status: ${classified.statusCode || 'N/A'}, Retryable: ${classified.isRetryable}]: ${sanitizedMsg}`,
           );
           pages.push({
             pageNumber: scene.pageNumber,
             imageUrl: null,
             status: 'FAILED',
           });
-          failedPages++;
         }
+
+        pages.sort((a: any, b: any) => a.pageNumber - b.pageNumber);
+        completedPages = pages.filter((p: any) => p.status === 'COMPLETED').length;
+        failedPages = pages.filter((p: any) => p.status === 'FAILED').length;
 
         currentMetadata = {
           ...metadata,
@@ -171,7 +267,9 @@ export class IllustrationService {
       }
 
       // 6. Finalize story_media record
-      const finalStatus = failedPages === totalPages ? 'FAILED' : 'COMPLETED';
+      completedPages = pages.filter((p: any) => p.status === 'COMPLETED').length;
+      failedPages = pages.filter((p: any) => p.status === 'FAILED').length;
+      const finalStatus = failedPages > 0 ? 'FAILED' : 'COMPLETED';
 
       await supabase
         .from('story_media')
@@ -182,14 +280,19 @@ export class IllustrationService {
         .eq('id', mediaRecordId);
 
       this.logger.log(
-        `[ILLUSTRATION:${storyId}] Completed illustration generation (${completedPages}/${totalPages})`,
+        `[ILLUSTRATION:${storyId}] Finished illustration cycle (${completedPages}/${totalPages} completed, ${failedPages} failed, status: ${finalStatus})`,
       );
-      return pages[0]?.imageUrl || '';
+      const firstCompleted = pages.find((p: any) => p.status === 'COMPLETED');
+      return firstCompleted?.imageUrl || '';
     } catch (error: any) {
-      this.logger.error(`[ILLUSTRATION:${storyId}] Pipeline failed`, error);
+      const classified = classifyProviderError(error);
+      const sanitizedMsg = sanitizeSecrets(classified.message);
+      this.logger.error(
+        `[ILLUSTRATION:${storyId}] Pipeline failed [Category: ${classified.category}]: ${sanitizedMsg}`,
+      );
       await supabase
         .from('story_media')
-        .update({ status: 'FAILED', failure_reason: error.message })
+        .update({ status: 'FAILED', failure_reason: sanitizedMsg })
         .eq('id', mediaRecordId);
       throw error;
     }

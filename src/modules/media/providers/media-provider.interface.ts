@@ -1,3 +1,11 @@
+export interface IllustrationResult {
+  provider: string;
+  metadata: any;
+  url?: string;
+  imageBase64?: string;
+  mimeType?: string;
+}
+
 export interface IMediaProvider {
   /**
    * Identifies the provider for logging and tracking.
@@ -18,7 +26,7 @@ export interface IMediaProvider {
   generateIllustration?(
     prompt: any,
     metadata?: Record<string, any>,
-  ): Promise<{ url: string; provider: string; metadata: any }>;
+  ): Promise<IllustrationResult>;
 
   /**
    * Checks the status of an ongoing generation request.
