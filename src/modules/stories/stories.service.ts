@@ -24,6 +24,7 @@ import {
 import { SubscriptionsService } from '../subscriptions/subscriptions.service.js';
 import type { JobDispatcher } from '../../common/jobs/job.interface.js';
 import * as crypto from 'crypto';
+import { RequestContext } from '../../common/middleware/request-context.js';
 
 @Injectable()
 export class StoriesService {
@@ -134,7 +135,7 @@ export class StoriesService {
 
     // 3. Connect to the AI Pipeline via Job Abstraction
     const jobResult = await this.jobDispatcher.dispatch('story-generation', {
-      user,
+      userId: user.id,
       requestId: request.id,
     });
     if (!jobResult.success) {
@@ -156,8 +157,8 @@ export class StoriesService {
     return this.storiesRepository.findAllByUser(user.id);
   }
 
-  async getStoryById(user: UserContext, id: string): Promise<StoryMetadata> {
-    return this.storiesRepository.findById(user.id, id);
+  async getStoryById(user: UserContext, id: string, options?: { useWorkerClient?: boolean }): Promise<StoryMetadata> {
+    return this.storiesRepository.findById(user.id, id, options);
   }
 
   async getFullStoryById(
@@ -240,16 +241,18 @@ export class StoriesService {
     user: UserContext,
     id: string,
     status: StoryStatus,
+    options?: { useWorkerClient?: boolean },
   ): Promise<StoryMetadata> {
-    return this.storiesRepository.updateStatus(user.id, id, status);
+    return this.storiesRepository.updateStatus(user.id, id, status, options);
   }
 
   async saveGeneratedStory(
     user: UserContext,
     requestId: string,
     story: GeneratedStory,
+    options?: { useWorkerClient?: boolean },
   ): Promise<void> {
-    await this.storiesRepository.saveGeneratedStory(user.id, requestId, story);
+    await this.storiesRepository.saveGeneratedStory(user.id, requestId, story, options);
 
     // Deduct credits if user is non-admin and balance available, and track usage
     if (!this.isAdminUser(user)) {
@@ -292,7 +295,7 @@ export class StoriesService {
 
     // 3. Trigger generation pipeline via Job Abstraction
     const jobResult = await this.jobDispatcher.dispatch('story-generation', {
-      user,
+      userId: user.id,
       requestId: id,
     });
     if (!jobResult.success) {
@@ -380,13 +383,17 @@ export class StoriesService {
         readingLevel,
       );
 
-      // 2. Plan story via AI Gateway
+      // 2. Preserve the requested child name throughout story generation
+      context.childName = childName;
+
+      // 3. Plan story using the same context passed to the writer
       const blueprint = await this.aiGateway.planStory(
         age,
         language,
         theme,
         selGoal,
         readingLevel,
+        context,
       );
 
       // 3. Write story via AI Gateway

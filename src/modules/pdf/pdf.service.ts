@@ -25,13 +25,15 @@ export class PdfExportService {
     @Optional() private readonly configService?: ConfigService,
   ) {}
 
-  /** Generate PDF and upload; returns signed download URL */
-  async exportStoryPdf(
+  /**
+   * Generates a raw PDF document buffer for a story using pdf-lib.
+   * Renders the cover page, all story pages with text and illustrations, and branding.
+   */
+  async generatePdfBytes(
     storyId: string,
     pages: Array<{ pageNumber: number; text: string; imageUrl?: string | null }>,
     metadata?: PdfExportMetadata,
-    userId?: string,
-  ): Promise<string> {
+  ): Promise<Uint8Array> {
     const pdfDoc = await PDFDocument.create();
     const helvetica = await pdfDoc.embedFont(StandardFonts.Helvetica);
     const helveticaBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
@@ -78,12 +80,7 @@ export class PdfExportService {
         const response = await fetch(coverImage);
         if (response.ok) {
           const imageBuffer = await response.arrayBuffer();
-          let embeddedImage;
-          if (coverImage.toLowerCase().includes('.png')) {
-            embeddedImage = await pdfDoc.embedPng(imageBuffer);
-          } else {
-            embeddedImage = await pdfDoc.embedJpg(imageBuffer);
-          }
+          const embeddedImage = await this.embedImageFromBuffer(pdfDoc, imageBuffer, coverImage);
           const maxW = width - 2 * margin;
           const maxH = 380;
           const scale = Math.min(maxW / embeddedImage.width, maxH / embeddedImage.height, 1);
@@ -143,12 +140,7 @@ export class PdfExportService {
           const response = await fetch(pageData.imageUrl);
           if (response.ok) {
             const imageBuffer = await response.arrayBuffer();
-            let embeddedImage;
-            if (pageData.imageUrl.toLowerCase().includes('.png')) {
-              embeddedImage = await pdfDoc.embedPng(imageBuffer);
-            } else {
-              embeddedImage = await pdfDoc.embedJpg(imageBuffer);
-            }
+            const embeddedImage = await this.embedImageFromBuffer(pdfDoc, imageBuffer, pageData.imageUrl);
             const maxW = width - 2 * margin;
             const maxH = 320;
             const scale = Math.min(maxW / embeddedImage.width, maxH / embeddedImage.height, 1);
@@ -192,12 +184,28 @@ export class PdfExportService {
       });
     }
 
-    const pdfBytes = await pdfDoc.save();
+    return await pdfDoc.save();
+  }
+
+  /** Generate PDF, upload to Supabase Storage, and return signed URL + storage filePath */
+  async exportStoryPdfDetailed(
+    storyId: string,
+    pages: Array<{ pageNumber: number; text: string; imageUrl?: string | null }>,
+    metadata?: PdfExportMetadata,
+    userId?: string,
+  ): Promise<{ signedUrl: string; filePath: string }> {
+    // Capture the caller-scoped Supabase client before asynchronous PDF rendering.
+    // Reuse the same authenticated client for Storage operations.
+
+
+    const supabase = this.supabaseService.getUserClient();
+    const pdfBytes = await this.generatePdfBytes(storyId, pages, metadata);
+
+
 
     // 3. Upload to Supabase Storage
-    const supabase = this.supabaseService.getUserClient();
     const bucket =
-      this.configService?.get<string>('EXPORTS_BUCKET') ?? 'story-pdfs';
+      this.configService?.get<string>('EXPORTS_BUCKET') ?? 'story-exports';
 
     // Canonical object path: <userId>/<storyId>/<timestamp>.pdf
     // Ensures folder 1 is auth.uid() so Supabase Storage RLS policy passes:
@@ -209,7 +217,7 @@ export class PdfExportService {
       .from(bucket)
       .upload(filePath, pdfBytes, {
         contentType: 'application/pdf',
-        upsert: true,
+        upsert: false,
       });
 
     if (uploadError) {
@@ -226,7 +234,51 @@ export class PdfExportService {
       throw new Error('Failed to generate PDF download URL');
     }
 
-    return signedUrlData.signedUrl;
+    return { signedUrl: signedUrlData.signedUrl, filePath };
+  }
+
+  /** Generate PDF and upload; returns signed download URL */
+  async exportStoryPdf(
+    storyId: string,
+    pages: Array<{ pageNumber: number; text: string; imageUrl?: string | null }>,
+    metadata?: PdfExportMetadata,
+    userId?: string,
+  ): Promise<string> {
+    const result = await this.exportStoryPdfDetailed(
+      storyId,
+      pages,
+      metadata,
+      userId,
+    );
+    return result.signedUrl;
+  }
+
+  private async embedImageFromBuffer(
+    pdfDoc: PDFDocument,
+    imageBuffer: ArrayBuffer,
+    sourceUrl?: string | null,
+  ) {
+    const bytes = new Uint8Array(imageBuffer);
+    const isPng =
+      bytes.length >= 8 &&
+      bytes[0] === 0x89 &&
+      bytes[1] === 0x50 &&
+      bytes[2] === 0x4e &&
+      bytes[3] === 0x47;
+
+    if (isPng || (sourceUrl && sourceUrl.toLowerCase().includes('.png'))) {
+      try {
+        return await pdfDoc.embedPng(imageBuffer);
+      } catch {
+        return await pdfDoc.embedJpg(imageBuffer);
+      }
+    } else {
+      try {
+        return await pdfDoc.embedJpg(imageBuffer);
+      } catch {
+        return await pdfDoc.embedPng(imageBuffer);
+      }
+    }
   }
 
   private wrapText(text: string, maxCharsPerLine = 75): string[] {

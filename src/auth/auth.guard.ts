@@ -68,15 +68,16 @@ export class AuthGuard implements CanActivate {
       throw new UnauthorizedException('Invalid or expired token');
     }
 
+    // Set user ID and authToken in request context before fetching roles
+    // so that Supabase RLS queries inside buildUserContext use the caller's JWT
+    RequestContext.userId = user.id;
+    RequestContext.authToken = token;
+
     // Build the full user context with roles and permissions
     const userContext = await this.rbacService.buildUserContext(
       user.id,
       user.email ?? '',
     );
-
-    // Set user ID and authToken in request context
-    RequestContext.userId = user.id;
-    RequestContext.authToken = token;
 
     // Attach the UserContext to the request for downstream use
     (request as Request & { user: UserContext }).user = userContext;

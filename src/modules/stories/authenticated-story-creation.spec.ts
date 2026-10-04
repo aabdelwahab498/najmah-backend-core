@@ -18,6 +18,15 @@ import {
   InternalServerErrorException,
 } from '@nestjs/common';
 
+jest.mock('../../common/middleware/request-context.js', () => ({
+  RequestContext: {
+    get authToken() { return 'fake-token'; },
+    get isWorkerContext() { return false; },
+    get requestId() { return 'fake-req'; },
+    get traceId() { return 'fake-trace'; },
+  }
+}));
+
 describe('Authenticated Story Request Creation RLS & Entitlements', () => {
   let storiesRepository: StoriesRepository;
   let storiesService: StoriesService;

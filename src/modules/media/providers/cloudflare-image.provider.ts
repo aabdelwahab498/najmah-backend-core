@@ -67,6 +67,9 @@ export class CloudflareImageProvider implements IMediaProvider {
     prompt: any,
     metadata?: Record<string, any>,
   ): Promise<IllustrationResult> {
+    const pageNumber = metadata?.pageNumber ?? 'N/A';
+    const storyId = metadata?.storyId ?? 'N/A';
+
     const nodeEnv = this.configService.get<string>('NODE_ENV');
     const accountId = this.configService.get<string>('CLOUDFLARE_ACCOUNT_ID');
     const apiToken = this.configService.get<string>('CLOUDFLARE_API_TOKEN');
@@ -90,8 +93,10 @@ export class CloudflareImageProvider implements IMediaProvider {
     const rawEndpoint = `https://api.cloudflare.com/client/v4/accounts/${accountId}/ai/run/${model}`;
 
     const promptText = this.buildPromptText(prompt);
+    // Cloudflare Workers AI FLUX.1 Schnell schema requires prompt (max 2048 chars) and steps (max 8)
+    const clampedPrompt = promptText.length > 2000 ? promptText.slice(0, 2000) : promptText;
     const body = {
-      prompt: `${promptText}\n[Format: High quality 16:9 children's book illustration]`,
+      prompt: clampedPrompt,
       steps: 4,
     };
 
@@ -155,10 +160,15 @@ export class CloudflareImageProvider implements IMediaProvider {
       }
 
       mimeType = this.detectMimeType(decodedBuffer);
+      const dimensions = this.detectDimensions(decodedBuffer, mimeType);
+
+      this.logger.log(
+        `[CLOUDFLARE_DIMENSIONS] Story: ${storyId}, Page: ${pageNumber}, Model: ${model}, Resolution: ${dimensions.width}x${dimensions.height}, MIME: ${mimeType}`,
+      );
 
       return {
         provider: this.name,
-        metadata: { ...metadata, prompt, model },
+        metadata: { ...metadata, prompt, model, dimensions },
         imageBase64,
         mimeType,
       };
@@ -175,7 +185,53 @@ export class CloudflareImageProvider implements IMediaProvider {
   private buildPromptText(prompt: any): string {
     if (typeof prompt === 'string') return prompt;
     if (prompt && typeof prompt.text === 'string') return prompt.text;
+    if (prompt && typeof prompt === 'object') {
+      const parts: string[] = [];
+      if (prompt.action) parts.push(`Scene: ${prompt.action}`);
+      if (prompt.characters) parts.push(`Characters: ${prompt.characters}`);
+      if (prompt.environment) parts.push(`Setting: ${prompt.environment}`);
+      if (prompt.style) parts.push(`Style: ${prompt.style}`);
+      if (prompt.lighting) parts.push(`Lighting: ${prompt.lighting}`);
+      if (prompt.emotion) parts.push(`Mood: ${prompt.emotion}`);
+      if (prompt.camera) parts.push(`Composition: ${prompt.camera}`);
+      if (parts.length > 0) return parts.join('. ') + '.';
+    }
     return JSON.stringify(prompt);
+  }
+
+  private detectDimensions(
+    buffer: Buffer,
+    mimeType: string,
+  ): { width: number; height: number } {
+    try {
+      if (mimeType === 'image/png' && buffer.length >= 24) {
+        const width = buffer.readUInt32BE(16);
+        const height = buffer.readUInt32BE(20);
+        if (width > 0 && height > 0) return { width, height };
+      }
+
+      if (mimeType === 'image/jpeg' && buffer.length >= 4) {
+        let offset = 2;
+        while (offset < buffer.length - 8) {
+          if (buffer[offset] !== 0xff) {
+            offset++;
+            continue;
+          }
+          const marker = buffer[offset + 1];
+          // SOF0 (0xC0), SOF1 (0xC1), SOF2 (0xC2)
+          if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+            const height = buffer.readUInt16BE(offset + 5);
+            const width = buffer.readUInt16BE(offset + 7);
+            if (width > 0 && height > 0) return { width, height };
+          }
+          const segmentLength = buffer.readUInt16BE(offset + 2);
+          offset += 2 + segmentLength;
+        }
+      }
+    } catch {
+      // Fallback to model canonical resolution
+    }
+    return { width: 1024, height: 1024 };
   }
 
   private detectMimeType(buffer: Buffer): string {

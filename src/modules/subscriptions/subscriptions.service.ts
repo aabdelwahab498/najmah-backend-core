@@ -4,6 +4,14 @@ import { MetricsService } from '../metrics/metrics.service.js';
 import type { UserContext } from '../rbac/interfaces/user-context.interface.js';
 import { Role } from '../rbac/enums/role.enum.js';
 
+export const CORE_FEATURES = [
+  'STORY_GENERATION',
+  'ILLUSTRATION_GENERATION',
+  'REGENERATE_ILLUSTRATION',
+  'PDF_EXPORT',
+  'AUDIO_NARRATION',
+];
+
 export interface UserSubscription {
   plan: string;
   status: string;
@@ -42,32 +50,8 @@ export class SubscriptionsService {
 
   /**
    * Retrieves the current user's subscription plan, status, features, and limits
-  /**
-   * Helper returning canonical default subscription for free tier users
-   * or users whose paid subscription expired/reverted to free tier.
-   */
-  private getFreeTierSubscription(): UserSubscription {
-    return {
-      plan: 'free',
-      status: 'ACTIVE',
-      features: [
-        'STORY_GENERATION',
-        'ILLUSTRATION_GENERATION',
-        'REGENERATE_ILLUSTRATION',
-        'PDF_EXPORT',
-        'AUDIO_NARRATION',
-      ],
-      limits: {
-        STORIES_PER_MONTH: 30,
-        STORIES_PER_DAY: 3,
-        ILLUSTRATIONS_PER_MONTH: 20,
-      },
-    };
-  }
-
-  /**
-   * Retrieves the current user's subscription plan, status, features, and limits
    * based on the canonical Lovable Cloud schema (`user_subscriptions` and `subscription_plans`).
+   * Resolves to the canonical 'free' plan if no active subscription exists.
    */
   async getUserSubscription(userId: string): Promise<UserSubscription> {
     const client = this.supabase.getUserClient();
@@ -89,41 +73,39 @@ export class SubscriptionsService {
         );
       }
 
-      // Missing subscription -> default canonical Free Tier
+      let effectivePlanTier = 'free';
+
       if (!subData) {
         this.logger.log(`User ${userId} has no explicit subscription record. Assigning canonical free tier.`);
-        return this.getFreeTierSubscription();
-      }
+      } else {
+        const rawTier = subData.plan_tier || 'free';
+        const planTier = String(rawTier).toLowerCase();
+        const statusRaw = subData.status ? String(subData.status).toLowerCase() : 'active';
+        const now = new Date();
+        const isExpired = subData.expires_at
+          ? new Date(subData.expires_at) <= now
+          : false;
 
-      const rawTier = subData.plan_tier || 'free';
-      const planTier = String(rawTier).toLowerCase();
-      const statusRaw = subData.status ? String(subData.status).toLowerCase() : 'active';
-      const now = new Date();
-      const isExpired = subData.expires_at
-        ? new Date(subData.expires_at) <= now
-        : false;
+        const isActive =
+          (statusRaw === 'active' ||
+            statusRaw === 'trialing' ||
+            statusRaw === 'active_trial' ||
+            statusRaw === 'free' ||
+            statusRaw === '') &&
+          !isExpired;
 
-      const isActive =
-        (statusRaw === 'active' ||
-          statusRaw === 'trialing' ||
-          statusRaw === 'active_trial' ||
-          statusRaw === 'free' ||
-          statusRaw === '') &&
-        !isExpired;
-
-      // Inactive or expired subscription
-      if (!isActive) {
-        if (planTier === 'free') {
-          return this.getFreeTierSubscription();
+        // Inactive or expired subscription
+        if (!isActive) {
+          this.logger.log(
+            `User ${userId} subscription (${planTier}) is inactive/expired (status: ${statusRaw}). Reverting to free tier.`,
+          );
+        } else {
+          effectivePlanTier = planTier;
         }
-        this.logger.log(
-          `User ${userId} subscription (${planTier}) is inactive/expired (status: ${statusRaw}). Reverting to free tier.`,
-        );
-        return this.getFreeTierSubscription();
       }
 
-      // Active subscription â€” fetch plan settings from canonical subscription_plans
-      const { data: planData } = await client
+      // Active subscription or resolved free tier â€” fetch plan settings from canonical subscription_plans
+      const { data: planData, error: planError } = await client
         .from('subscription_plans')
         .select(`
           id,
@@ -142,57 +124,64 @@ export class SubscriptionsService {
           active,
           sort_order
         `)
-        .eq('tier', planTier)
+        .eq('tier', effectivePlanTier)
         .eq('active', true)
         .maybeSingle();
 
       const features: string[] = ['STORY_GENERATION'];
 
-      if (planData) {
-        if (
-          planData.allow_illustrations !== false ||
-          (planData.illustration_credits && planData.illustration_credits > 0)
-        ) {
-          features.push('ILLUSTRATION_GENERATION', 'REGENERATE_ILLUSTRATION');
-        }
-        if (planData.allow_pdf !== false) {
-          features.push('PDF_EXPORT');
-        }
-        if (planData.allow_audio !== false) {
-          features.push('AUDIO_NARRATION');
-        }
-        if (Array.isArray(planData.features)) {
-          for (const item of planData.features) {
-            if (typeof item === 'string' && !features.includes(item)) {
-              features.push(item);
-            } else if (
-              item &&
-              typeof item === 'object' &&
-              item.feature_key &&
-              !features.includes(item.feature_key)
-            ) {
-              features.push(item.feature_key);
-            }
+      if (planError || !planData) {
+        this.logger.error(
+          `Failed to load canonical subscription plan for tier: ${effectivePlanTier}. Fail-safe active.`
+        );
+        // Fail-safe behavior: do not grant permissive limits if DB row is missing
+        return {
+          plan: effectivePlanTier,
+          status: 'ACTIVE', // still return ACTIVE so it doesn't hard-block downstream that expects an object
+          features: ['STORY_GENERATION'], // Only allow very basic text generation
+          limits: {
+            STORIES_PER_MONTH: 0,
+            STORIES_PER_DAY: 0,
+            ILLUSTRATIONS_PER_MONTH: 0,
+          },
+        };
+      }
+
+      if (
+        planData.allow_illustrations !== false ||
+        (planData.illustration_credits && planData.illustration_credits > 0)
+      ) {
+        features.push('ILLUSTRATION_GENERATION', 'REGENERATE_ILLUSTRATION');
+      }
+      if (planData.allow_pdf !== false) {
+        features.push('PDF_EXPORT');
+      }
+      if (planData.allow_audio !== false) {
+        features.push('AUDIO_NARRATION');
+      }
+      if (Array.isArray(planData.features)) {
+        for (const item of planData.features) {
+          if (typeof item === 'string' && !features.includes(item)) {
+            features.push(item);
+          } else if (
+            item &&
+            typeof item === 'object' &&
+            item.feature_key &&
+            !features.includes(item.feature_key)
+          ) {
+            features.push(item.feature_key);
           }
         }
-      } else {
-        // Canonical defaults if plan row is unpopulated
-        features.push(
-          'ILLUSTRATION_GENERATION',
-          'REGENERATE_ILLUSTRATION',
-          'PDF_EXPORT',
-          'AUDIO_NARRATION',
-        );
       }
 
       const limits: Record<string, number | null> = {
-        STORIES_PER_MONTH: planData?.monthly_story_limit ?? (planTier === 'free' ? 30 : null),
-        STORIES_PER_DAY: planData?.daily_story_limit ?? (planTier === 'free' ? 3 : null),
-        ILLUSTRATIONS_PER_MONTH: planData?.illustration_credits ?? (planTier === 'free' ? 20 : null),
+        STORIES_PER_MONTH: planData.monthly_story_limit ?? 0,
+        STORIES_PER_DAY: planData.daily_story_limit ?? 0,
+        ILLUSTRATIONS_PER_MONTH: planData.illustration_credits ?? 0,
       };
 
       return {
-        plan: planTier,
+        plan: effectivePlanTier,
         status: 'ACTIVE',
         features,
         limits,
@@ -309,8 +298,8 @@ export class SubscriptionsService {
   }
 
   private async getDailyStoryCount(userId: string): Promise<number> {
-    const startOfDay = new Date();
-    startOfDay.setHours(0, 0, 0, 0);
+    const now = new Date();
+    const startOfDay = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 0, 0, 0, 0));
 
     const client = this.supabase.getUserClient();
     try {
@@ -457,9 +446,8 @@ export class SubscriptionsService {
    * Fetch current month's usage count for a specific usage event.
    */
   async getMonthlyUsage(userId: string, eventType: string): Promise<number> {
-    const startOfMonth = new Date();
-    startOfMonth.setDate(1);
-    startOfMonth.setHours(0, 0, 0, 0);
+    const now = new Date();
+    const startOfMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1, 0, 0, 0, 0));
 
     const client = this.supabase.getUserClient();
     const startTime = Date.now();
@@ -474,8 +462,7 @@ export class SubscriptionsService {
 
         if (
           historyCount !== null &&
-          historyCount !== undefined &&
-          historyCount > 0
+          historyCount !== undefined
         ) {
           return historyCount;
         }

@@ -22,7 +22,7 @@ describe('PdfExportService', () => {
 
     mockConfigService = {
       get: jest.fn((key: string, defaultVal?: string) => {
-        if (key === 'EXPORTS_BUCKET') return 'story-pdfs';
+        if (key === 'EXPORTS_BUCKET') return 'story-exports';
         return defaultVal;
       }),
     };
@@ -47,7 +47,7 @@ describe('PdfExportService', () => {
     service = module.get<PdfExportService>(PdfExportService);
   });
 
-  it('should upload PDF to story-pdfs bucket and never pdf_exports', async () => {
+  it('should upload PDF to story-exports bucket and never pdf_exports', async () => {
     const pages = [
       { pageNumber: 1, text: 'Once upon a time in a magical land.' },
     ];
@@ -56,12 +56,12 @@ describe('PdfExportService', () => {
     const url = await service.exportStoryPdf('story-123', pages, metadata, 'user-999');
 
     expect(url).toBe('https://example.com/story.pdf');
-    expect(mockSupabaseClient.storage.from).toHaveBeenCalledWith('story-pdfs');
+    expect(mockSupabaseClient.storage.from).toHaveBeenCalledWith('story-exports');
     expect(mockSupabaseClient.storage.from).not.toHaveBeenCalledWith('pdf_exports');
   });
 
   it('should construct upload path as <userId>/<storyId>/<filename>.pdf with first folder matching userId', async () => {
-    const storageObj = mockSupabaseClient.storage.from('story-pdfs');
+    const storageObj = mockSupabaseClient.storage.from('story-exports');
     const pages = [{ pageNumber: 1, text: 'Once upon a time.' }];
     const metadata = { title: 'Story Title' };
 
@@ -80,6 +80,10 @@ describe('PdfExportService', () => {
 
     // C. Signed URL uses the exact uploaded path
     expect(storageObj.createSignedUrl).toHaveBeenCalledWith(uploadedPath, 86400);
+
+    // D. Upsert must be false to avoid UPDATE permissions
+    const uploadOptions = storageObj.upload.mock.calls[0][2];
+    expect(uploadOptions.upsert).toBe(false);
   });
 
   it('should respect custom EXPORTS_BUCKET env variable if configured', async () => {

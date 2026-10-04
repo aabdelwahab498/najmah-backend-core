@@ -124,6 +124,7 @@ describe('StoryGenerationOrchestrator', () => {
       mockUser,
       mockRequestId,
       mockStory,
+      { useWorkerClient: true },
     );
     expect(mediaService.createIllustrationJob).toHaveBeenCalledWith(
       mockRequestId,
@@ -176,6 +177,7 @@ describe('StoryGenerationOrchestrator', () => {
       mockUser,
       mockRequestId,
       mockStory,
+      { useWorkerClient: true },
     );
   });
 
@@ -235,6 +237,7 @@ describe('StoryGenerationOrchestrator', () => {
       mockRequestId,
       StoryStatus.GENERATING,
       StoryStatus.FAILED,
+      { useWorkerClient: true },
     );
   });
 
@@ -270,10 +273,10 @@ describe('StoryGenerationOrchestrator', () => {
 
     await expect(orchestrator.generateStory(mockUser, mockRequestId)).rejects.toThrow();
     expect(lifecycleManager.transitionStatus).toHaveBeenNthCalledWith(
-      1, mockUser, mockRequestId, StoryStatus.FAILED, StoryStatus.QUEUED,
+      1, mockUser, mockRequestId, StoryStatus.FAILED, StoryStatus.QUEUED, { useWorkerClient: true }
     );
     expect(lifecycleManager.transitionStatus).toHaveBeenNthCalledWith(
-      2, mockUser, mockRequestId, StoryStatus.QUEUED, StoryStatus.GENERATING,
+      2, mockUser, mockRequestId, StoryStatus.QUEUED, StoryStatus.GENERATING, { useWorkerClient: true }
     );
   });
 

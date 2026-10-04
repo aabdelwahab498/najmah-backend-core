@@ -40,3 +40,15 @@ backend-tree.txt
 *.tar
 *.tar.gz
 *.rar
+node_modules/
+dist/
+dist_old*/
+coverage/
+.env
+.env.*
+!.env.example
+*.log
+*.pem
+*.key
+*.p12
+*.pfx

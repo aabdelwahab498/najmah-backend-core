@@ -1,9 +1,10 @@
-import { Injectable, Logger, OnModuleInit, OnModuleDestroy } from '@nestjs/common';
+import { Injectable, Logger, OnModuleInit, OnModuleDestroy, Optional, Inject } from '@nestjs/common';
 import { Job, Worker, UnrecoverableError } from 'bullmq';
 import { AudioService } from '../audio.service.js';
 import { MediaService } from '../media.service.js';
 import { RedisService } from '../../redis/redis.service.js';
 import { RequestContext } from '../../../common/middleware/request-context.js';
+import { JobDispatcher } from '../../../common/jobs/job.interface.js';
 import {
   classifyProviderError,
   sanitizeSecrets,
@@ -18,9 +19,27 @@ export class StoryMediaProcessor implements OnModuleInit, OnModuleDestroy {
     private readonly audioService: AudioService,
     private readonly mediaService: MediaService,
     private readonly redisService: RedisService,
+    @Optional()
+    @Inject('JobDispatcher')
+    private readonly jobDispatcher?: any,
   ) {}
 
   onModuleInit(): void {
+    if (this.jobDispatcher) {
+      this.jobDispatcher.registerHandler('illustration-job', async (payloadData: any) => {
+        const data = await this.process({ data: payloadData, name: 'illustration-job' } as any);
+        return { success: true, data };
+      });
+      this.jobDispatcher.registerHandler('story-illustration', async (payloadData: any) => {
+        const data = await this.process({ data: payloadData, name: 'story-illustration' } as any);
+        return { success: true, data };
+      });
+      this.jobDispatcher.registerHandler('audio-generation', async (payloadData: any) => {
+        const data = await this.process({ data: payloadData, name: 'audio-generation' } as any);
+        return { success: true, data };
+      });
+    }
+
     const isWorker = process.env.IS_WORKER === 'true';
     if (!isWorker) {
       this.logger.log('StoryMediaProcessor: HTTP process acting as producer-only (IS_WORKER != true). Worker consumer skipped.');
@@ -76,18 +95,26 @@ export class StoryMediaProcessor implements OnModuleInit, OnModuleDestroy {
         requestId: String(job.id || storyId || 'media-req'),
         traceId: String(job.id || 'media-trace'),
         userId,
-        authToken: userJwt,
+        isWorkerContext: true,
       },
       async () => {
         try {
           if (effectiveType === 'audio-generation' || effectiveType === 'story-audio') {
-            return await this.audioService.generateNarration(storyId);
+            if (!storyId || !mediaId) {
+              throw new UnrecoverableError('Audio job has missing required context');
+            }
+            return await this.audioService.processAudioJob(mediaId, storyId, job.data.options);
           }
 
-          if (effectiveType === 'illustration-job' || effectiveType === 'story-illustration') {
+          if (
+            effectiveType === 'illustration-job' ||
+            effectiveType === 'story-illustration' ||
+            effectiveType === 'ILLUSTRATION' ||
+            effectiveType === 'illustration'
+          ) {
             // No public creation method from workers: it would skip already-created
             // records and can otherwise create a duplicate billable job.
-            if (!storyId || !mediaId || !userId || !userJwt) {
+            if (!storyId || !mediaId || !userId) {
               throw new UnrecoverableError('Illustration job has missing required context');
             }
             const page = pageNumber === undefined || pageNumber === null

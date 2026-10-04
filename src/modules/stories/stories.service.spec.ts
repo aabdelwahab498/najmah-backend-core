@@ -165,10 +165,10 @@ describe('StoriesService', () => {
         expect.any(Object),
         'level_3',
       );
-      expect(mockOrchestrator.generateStory).toHaveBeenCalledWith(
-        mockUser,
-        'req-1',
-      );
+      expect(mockJobDispatcher.dispatch).toHaveBeenCalledWith('story-generation', {
+        userId: mockUser.id,
+        requestId: 'req-1',
+      });
     });
 
     it('should fallback to ai context reading level', async () => {
@@ -467,7 +467,7 @@ describe('StoriesService', () => {
 
       expect(result.id).toBe('req-admin-1');
       expect(mockJobDispatcher.dispatch).toHaveBeenCalledWith('story-generation', {
-        user: mockAdminUser,
+        userId: mockAdminUser.id,
         requestId: 'req-admin-1',
       });
     });
@@ -564,7 +564,7 @@ describe('StoriesService', () => {
 
       expect(result.id).toBe('req-free-1');
       expect(mockJobDispatcher.dispatch).toHaveBeenCalledWith('story-generation', {
-        user: mockUser,
+        userId: mockUser.id,
         requestId: 'req-free-1',
       });
     });
@@ -599,7 +599,7 @@ describe('StoriesService', () => {
       });
 
       expect(mockJobDispatcher.dispatch).toHaveBeenCalledWith('story-generation', {
-        user: mockAdminUser,
+        userId: mockAdminUser.id,
         requestId: 'req-bullmq-1',
       });
     });

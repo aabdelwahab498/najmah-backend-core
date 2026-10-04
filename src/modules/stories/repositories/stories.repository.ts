@@ -11,6 +11,8 @@ import { StoryStatus } from '../enums/story-status.enum.js';
 import { CreateStoryRequestDto } from '../dto/create-story-request.dto.js';
 import { GeneratedStory } from '../../ai/interfaces/generated-story.interface.js';
 
+import { RequestContext } from '../../../common/middleware/request-context.js';
+
 @Injectable()
 export class StoriesRepository {
   private readonly logger = new Logger(StoriesRepository.name);
@@ -22,6 +24,21 @@ export class StoriesRepository {
     dto: CreateStoryRequestDto,
     readingLevel: string,
   ): Promise<StoryMetadata> {
+    const hasToken = !!RequestContext.authToken;
+    const reqId = RequestContext.requestId || 'unknown-req';
+    const traceId = RequestContext.traceId || 'unknown-trace';
+
+    if (!hasToken) {
+      this.logger.error(
+        `[STORY_CREATE_ERROR] Authenticated token context missing for user ${userId}. operation=story_request_insert requestId=${reqId} traceId=${traceId} authContextPresent=false`,
+      );
+      throw new InternalServerErrorException('Failed to create story request');
+    }
+
+    this.logger.log(
+      `operation=story_request_insert requestId=${reqId} traceId=${traceId} userId=${userId} authContextPresent=true`,
+    );
+
     const { data, error } = await this.supabase
       .getUserClient()
       .from('story_requests')
@@ -40,6 +57,9 @@ export class StoriesRepository {
       .single();
 
     if (error || !data) {
+      this.logger.error(
+        `[STORY_CREATE_ERROR] Supabase insert failed for user ${userId}. Error: ${error?.message} | Code: ${error?.code} | Details: ${error?.details} | Hint: ${error?.hint}`,
+      );
       throw new InternalServerErrorException('Failed to create story request');
     }
 
@@ -179,9 +199,15 @@ export class StoriesRepository {
     }
   }
 
-  async findById(userId: string, id: string): Promise<StoryMetadata> {
-    const { data, error } = await this.supabase
-      .getUserClient()
+  private getClient(options?: { useWorkerClient?: boolean }) {
+    if (options?.useWorkerClient) {
+      return this.supabase.getWorkerClient();
+    }
+    return this.supabase.getUserClient();
+  }
+
+  async findById(userId: string, id: string, options?: { useWorkerClient?: boolean }): Promise<StoryMetadata> {
+    const { data, error } = await this.getClient(options)
       .from('story_requests')
       .select('*')
       .eq('user_id', userId)
@@ -192,8 +218,7 @@ export class StoriesRepository {
       return this.mapToMetadata(data);
     }
 
-    const { data: legacyData, error: legacyErr } = await this.supabase
-      .getUserClient()
+    const { data: legacyData, error: legacyErr } = await this.getClient(options)
       .from('ai_story_history')
       .select('*')
       .eq('id', id)
@@ -216,9 +241,9 @@ export class StoriesRepository {
     userId: string,
     id: string,
     status: StoryStatus,
+    options?: { useWorkerClient?: boolean },
   ): Promise<StoryMetadata> {
-    const { data, error } = await this.supabase
-      .getUserClient()
+    const { data, error } = await this.getClient(options)
       .from('story_requests')
       .update({ status })
       .eq('user_id', userId)
@@ -237,7 +262,21 @@ export class StoriesRepository {
     userId: string,
     requestId: string,
     story: GeneratedStory,
+    options?: { useWorkerClient?: boolean },
   ): Promise<void> {
+    // 1. Verify ownership explicitly
+    const { data: request, error: reqError } = await this.getClient(options)
+      .from('story_requests')
+      .select('id')
+      .eq('id', requestId)
+      .eq('user_id', userId)
+      .single();
+
+    if (reqError || !request) {
+      throw new NotFoundException(`Story request ${requestId} not found or unauthorized for user ${userId}`);
+    }
+
+    // 2. Map payload
     const meta = (story.metadata || {}) as Record<string, any>;
     const selOutcome = meta.sel_outcome || {
       skill: meta.selGoal || 'Empathy',
@@ -255,8 +294,8 @@ export class StoriesRepository {
     const ageBand =
       meta.age_band || (ageVal <= 5 ? '3-5' : ageVal <= 8 ? '6-8' : '9-12');
 
-    const { error } = await this.supabase
-      .getUserClient()
+    // 3. Upsert is idempotent and strictly bound to request_id primary key
+    const { error } = await this.getClient(options)
       .from('ai_story_history')
       .upsert({
         id: requestId,

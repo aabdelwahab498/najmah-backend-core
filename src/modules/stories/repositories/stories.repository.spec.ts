@@ -7,6 +7,15 @@ import {
 } from '@nestjs/common';
 import { StoryStatus } from '../enums/story-status.enum.js';
 
+jest.mock('../../../common/middleware/request-context.js', () => ({
+  RequestContext: {
+    get authToken() { return 'fake-token'; },
+    get isWorkerContext() { return false; },
+    get requestId() { return 'fake-req'; },
+    get traceId() { return 'fake-trace'; },
+  }
+}));
+
 describe('StoriesRepository', () => {
   let repository: StoriesRepository;
 
@@ -120,6 +129,7 @@ describe('StoriesRepository', () => {
   describe('canonical backend compatibility', () => {
     it('saveGeneratedStory writes exclusively to ai_story_history and NEVER to stories table', async () => {
       mockSupabaseClient.upsert = jest.fn().mockResolvedValue({ error: null });
+      mockSupabaseClient.single.mockResolvedValueOnce({ data: { id: 'req-100' }, error: null });
 
       await repository.saveGeneratedStory('u1', 'req-100', {
         title: 'User Generated Story',

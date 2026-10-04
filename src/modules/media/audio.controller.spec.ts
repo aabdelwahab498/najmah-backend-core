@@ -41,9 +41,9 @@ describe('AudioController', () => {
       const mockResult = { mediaId: '123', status: 'PENDING' };
       jest.spyOn(service, 'generateNarration').mockResolvedValue(mockResult);
 
-      const result = await controller.generateNarration('story-123');
+      const result = await controller.generateNarration('story-123', {});
 
-      expect(service.generateNarration).toHaveBeenCalledWith('story-123');
+      expect(service.generateNarration).toHaveBeenCalledWith('story-123', {});
       expect(result).toEqual(mockResult);
     });
   });
@@ -65,9 +65,9 @@ describe('AudioController', () => {
       const mockResult = { mediaId: '123', status: 'PENDING' };
       jest.spyOn(service, 'retryNarration').mockResolvedValue(mockResult);
 
-      const result = await controller.retryNarration('story-123');
+      const result = await controller.retryNarration('story-123', { character: 'wizard' });
 
-      expect(service.retryNarration).toHaveBeenCalledWith('story-123');
+      expect(service.retryNarration).toHaveBeenCalledWith('story-123', { character: 'wizard' });
       expect(result).toEqual(mockResult);
     });
   });
@@ -89,13 +89,14 @@ describe('AudioController', () => {
       const mockResult = { audioContent: 'mockBase64' };
       jest.spyOn(service, 'synthesizeTts').mockResolvedValue(mockResult);
 
+      const mockUser = { id: 'user-1', email: 'test@test.com', role: 'user', type: 'authenticated' };
       const result = await controller.synthesizeTts({
         text: 'hello',
         language: 'en',
         character: 'narrator',
-      });
+      }, mockUser as any);
 
-      expect(service.synthesizeTts).toHaveBeenCalledWith('hello', 'en', 'narrator');
+      expect(service.synthesizeTts).toHaveBeenCalledWith('hello', 'en', 'narrator', undefined, 'user-1');
       expect(result).toEqual(mockResult);
     });
   });

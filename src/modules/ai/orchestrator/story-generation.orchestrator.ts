@@ -52,7 +52,7 @@ export class StoryGenerationOrchestrator {
       this.logger.log(`Starting generation for request: ${requestId}`);
 
       // Step 1: Retrieve request and update lifecycle status forward-only
-      const request = await this.storiesService.getStoryById(user, requestId);
+      const request = await this.storiesService.getStoryById(user, requestId, { useWorkerClient: true });
       childId = request.childId || '';
 
       let currentStatus = request.status;
@@ -66,6 +66,7 @@ export class StoryGenerationOrchestrator {
           requestId,
           StoryStatus.FAILED,
           StoryStatus.QUEUED,
+          { useWorkerClient: true },
         );
         currentStatus = StoryStatus.QUEUED;
       }
@@ -76,6 +77,7 @@ export class StoryGenerationOrchestrator {
           requestId,
           StoryStatus.DRAFT,
           StoryStatus.QUEUED,
+          { useWorkerClient: true },
         );
         currentStatus = StoryStatus.QUEUED;
         this.lifecycleManager.updateProgress(
@@ -93,6 +95,7 @@ export class StoryGenerationOrchestrator {
           requestId,
           StoryStatus.QUEUED,
           StoryStatus.GENERATING,
+          { useWorkerClient: true },
         );
         currentStatus = StoryStatus.GENERATING;
       }
@@ -303,6 +306,7 @@ export class StoryGenerationOrchestrator {
         user,
         requestId,
         generatedStory,
+        { useWorkerClient: true },
       );
 
       // Step 7: Update status to GENERATED
@@ -311,6 +315,7 @@ export class StoryGenerationOrchestrator {
         requestId,
         StoryStatus.GENERATING,
         StoryStatus.GENERATED,
+        { useWorkerClient: true },
       );
       this.lifecycleManager.updateProgress(
         user,
@@ -348,7 +353,7 @@ export class StoryGenerationOrchestrator {
 
       try {
         const currentRequest = markFailedOnError
-          ? await this.storiesService.getStoryById(user, requestId)
+          ? await this.storiesService.getStoryById(user, requestId, { useWorkerClient: true })
           : null;
         if (currentRequest && currentRequest.status !== StoryStatus.FAILED) {
           await this.lifecycleManager.transitionStatus(
@@ -356,6 +361,7 @@ export class StoryGenerationOrchestrator {
             requestId,
             currentRequest.status,
             StoryStatus.FAILED,
+            { useWorkerClient: true },
           );
         }
       } catch (statusError) {

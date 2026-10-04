@@ -61,9 +61,8 @@ export class StoryGenerationProcessor implements OnModuleInit, OnModuleDestroy {
   }
 
   async process(job: Job<any, any, string>): Promise<any> {
-    const { requestId, user: payloadUser, userId: payloadUserId, userJwt: payloadUserJwt } = job.data;
+    const { requestId, user: payloadUser, userId: payloadUserId } = job.data;
     const userId = payloadUser?.id || payloadUserId;
-    const userJwt = payloadUserJwt || payloadUser?.jwt;
 
     this.logger.log(
       `[WORKER_START] Processing story generation job ${job.id} for request ${requestId} (attempt ${job.attemptsMade + 1})`,
@@ -82,7 +81,7 @@ export class StoryGenerationProcessor implements OnModuleInit, OnModuleDestroy {
         requestId: String(job.id || requestId || 'worker-req'),
         traceId: String(job.id || 'worker-trace'),
         userId,
-        authToken: userJwt,
+        isWorkerContext: true,
       },
       async () => {
         try {
@@ -131,6 +130,7 @@ export class StoryGenerationProcessor implements OnModuleInit, OnModuleDestroy {
                 user.id,
                 requestId,
                 StoryStatus.FAILED,
+                { useWorkerClient: true },
               );
             } catch {
               // Best effort status update

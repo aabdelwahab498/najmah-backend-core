@@ -8,7 +8,7 @@ import { SubscriptionsService } from '../../subscriptions/subscriptions.service.
 import { MetricsService } from '../../metrics/metrics.service.js';
 import { ConfigService } from '@nestjs/config';
 import { MediaService } from '../media.service.js';
-import { BadRequestException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, NotFoundException, ForbiddenException } from '@nestjs/common';
 
 describe('IllustratedStoryExportService', () => {
   let service: IllustratedStoryExportService;
@@ -23,6 +23,15 @@ describe('IllustratedStoryExportService', () => {
 
   const mockClient = {
     from: jest.fn(),
+    rpc: jest.fn().mockImplementation(async (funcName: string, args: any) => {
+      if (funcName === 'upsert_pdf_story_media') {
+        return {
+          data: { id: 'pdf-media-1', status: 'COMPLETED', url: args.p_url },
+          error: null,
+        };
+      }
+      return { data: null, error: null };
+    }),
     storage: {
       from: jest.fn().mockReturnValue({
         upload: jest.fn().mockResolvedValue({ error: null }),
@@ -289,7 +298,7 @@ describe('IllustratedStoryExportService', () => {
       expect(res.content).toContain('[Page 2]\nPage 2 text');
     });
 
-    it('should format Arabic story text correctly preserving UTF-8 Unicode', async () => {
+    it('should format Arabic story text correctly preserving UTF-8 Unicode and upload with upsert: false', async () => {
       const canonicalStory = {
         id: 'story-2',
         request_id: 'req-2',
@@ -309,10 +318,28 @@ describe('IllustratedStoryExportService', () => {
       expect(res.filename).toContain('رحلة_إلى_القمر.txt');
       expect(res.content).toContain('رحلة إلى القمر');
       expect(res.content).toContain('في قديم الزمان كانت هناك أميرة مغامرة.');
+
+      const uploadMock = mockClient.storage.from('story-exports').upload;
+      expect(uploadMock).toHaveBeenCalled();
+      const uploadedPath = uploadMock.mock.calls[0][0];
+      const uploadOptions = uploadMock.mock.calls[0][2];
+      
+      expect(uploadOptions.upsert).toBe(false);
+      expect(uploadedPath).toMatch(/^user-1\/story-2\/\d+-.*\.txt$/);
     });
   });
 
   describe('exportStoryAudio', () => {
+    it('should reject export if caller lacks AUDIO_NARRATION entitlement', async () => {
+      mockSubscriptionsService.canAccessFeature.mockResolvedValueOnce({ allowed: false });
+      
+      await expect(service.exportStoryAudio('story-1', 'user-1')).rejects.toThrow(
+        ForbiddenException,
+      );
+
+      expect(mockSubscriptionsService.canAccessFeature).toHaveBeenCalledWith('user-1', 'AUDIO_NARRATION');
+    });
+
     it('should throw NotFoundException if audio is not generated', async () => {
       const canonicalStory = {
         id: 'story-1',
@@ -386,7 +413,8 @@ describe('IllustratedStoryExportService', () => {
   });
 
   describe('exportStoryZip', () => {
-    it('should return ZIP download URL on success', async () => {
+    it('should return ZIP download URL on success and use upsert: false with ownerId scoped path', async () => {
+      mockClient.storage.from('story-exports').upload.mockClear();
       const canonicalStory = {
         id: 'story-1',
         request_id: 'req-1',
@@ -405,6 +433,14 @@ describe('IllustratedStoryExportService', () => {
       expect(res.status).toBe('COMPLETED');
       expect(res.download_url).toBe('http://test.com/zip');
       expect(res.filename).toBe('story-bundle.zip');
+
+      const uploadMock = mockClient.storage.from('story-exports').upload;
+      expect(uploadMock).toHaveBeenCalled();
+      const uploadedPath = uploadMock.mock.calls[0][0];
+      const uploadOptions = uploadMock.mock.calls[0][2];
+      
+      expect(uploadOptions.upsert).toBe(false);
+      expect(uploadedPath).toMatch(/^user-1\/story-1\/\d+-bundle\.zip$/);
     });
   });
 });

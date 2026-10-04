@@ -39,8 +39,8 @@ describe('Illustration Reliability & Resilience Regression Suite (A through K)',
     };
 
     mockCreditsService = {
-      getBalance: jest.fn().mockResolvedValue({ balance: 100 }),
-      consumeCredits: jest.fn().mockResolvedValue({ success: true }),
+      getIllustrationBalance: jest.fn().mockResolvedValue({ balance: 100 }),
+      consumeIllustrationCredits: jest.fn().mockResolvedValue({ success: true }),
     };
 
     const mockSubscriptionsService = {
@@ -96,6 +96,8 @@ describe('Illustration Reliability & Resilience Regression Suite (A through K)',
       mockCreditsService as any,
       mockUsageService as any,
       mockSubscriptionsService as any,
+      undefined,
+      { dispatch: jest.fn().mockResolvedValue({ success: true }), registerHandler: jest.fn() } as any,
     );
   });
 
@@ -263,7 +265,7 @@ describe('Illustration Reliability & Resilience Regression Suite (A through K)',
     const response = await mediaService.createIllustrationJob(storyId, 'user-1');
     expect(response.status).toBe('GENERATING');
     // Credits should NOT be consumed on retry of existing failed job!
-    expect(mockCreditsService.consumeCredits).not.toHaveBeenCalled();
+    expect(mockCreditsService.consumeIllustrationCredits).not.toHaveBeenCalled();
   });
 
   // H) Partial story retries only missing/failed pages

@@ -35,16 +35,17 @@ export class StoryLifecycleManager {
     requestId: string,
     currentStatus: StoryStatus,
     newStatus: StoryStatus,
+    options?: { useWorkerClient?: boolean },
   ): Promise<void> {
     if (!this.isValidTransition(currentStatus, newStatus)) {
       throw new InvalidStatusTransitionException(currentStatus, newStatus);
     }
 
     // Persist transition
-    await this.storiesService.updateStoryStatus(user, requestId, newStatus);
+    await this.storiesService.updateStoryStatus(user, requestId, newStatus, options);
 
     // Get the basic details to build event payload
-    const request = await this.storiesService.getStoryById(user, requestId);
+    const request = await this.storiesService.getStoryById(user, requestId, options);
 
     const payload: StoryEventPayload = {
       requestId,

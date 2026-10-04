@@ -14,6 +14,7 @@ describe('CreditsService', () => {
   beforeEach(async () => {
     mockSupabaseClient = {
       from: jest.fn(),
+      rpc: jest.fn(),
     };
 
     supabaseServiceMock = {
@@ -38,9 +39,9 @@ describe('CreditsService', () => {
     expect(service).toBeDefined();
   });
 
-  it('illustration_credits balance 20 => getBalance returns 20', async () => {
+  it('user_credits balance 20 => getBalance returns 20', async () => {
     mockSupabaseClient.from.mockImplementation((table: string) => {
-      if (table === 'illustration_credits') {
+      if (table === 'user_credits') {
         return {
           select: jest.fn().mockReturnValue({
             eq: jest.fn().mockReturnValue({
@@ -52,7 +53,13 @@ describe('CreditsService', () => {
           }),
         };
       }
-      return {};
+      return {
+        select: jest.fn().mockReturnValue({
+          eq: jest.fn().mockReturnValue({
+            maybeSingle: jest.fn().mockResolvedValue({ data: null, error: null }),
+          }),
+        }),
+      };
     });
 
     const result = await service.getBalance('user-1');
@@ -60,10 +67,10 @@ describe('CreditsService', () => {
     expect(result.balance).toBe(20);
   });
 
-  it('canonical row takes precedence over user_credits', async () => {
-    const userCreditsSpy = jest.fn();
+  it('canonical user_credits row takes precedence over illustration_credits fallback', async () => {
+    const illustrationCreditsSpy = jest.fn();
     mockSupabaseClient.from.mockImplementation((table: string) => {
-      if (table === 'illustration_credits') {
+      if (table === 'user_credits') {
         return {
           select: jest.fn().mockReturnValue({
             eq: jest.fn().mockReturnValue({
@@ -75,8 +82,8 @@ describe('CreditsService', () => {
           }),
         };
       }
-      if (table === 'user_credits') {
-        userCreditsSpy();
+      if (table === 'illustration_credits') {
+        illustrationCreditsSpy();
         return {
           select: jest.fn().mockReturnValue({
             eq: jest.fn().mockReturnValue({
@@ -88,17 +95,23 @@ describe('CreditsService', () => {
           }),
         };
       }
-      return {};
+      return {
+        select: jest.fn().mockReturnValue({
+          eq: jest.fn().mockReturnValue({
+            maybeSingle: jest.fn().mockResolvedValue({ data: null, error: null }),
+          }),
+        }),
+      };
     });
 
     const result = await service.getBalance('user-1');
     expect(result.balance).toBe(20);
-    expect(userCreditsSpy).not.toHaveBeenCalled();
+    expect(illustrationCreditsSpy).not.toHaveBeenCalled();
   });
 
   it('canonical query error does NOT silently become balance 0', async () => {
     mockSupabaseClient.from.mockImplementation((table: string) => {
-      if (table === 'illustration_credits') {
+      if (table === 'user_credits') {
         return {
           select: jest.fn().mockReturnValue({
             eq: jest.fn().mockReturnValue({
@@ -110,7 +123,13 @@ describe('CreditsService', () => {
           }),
         };
       }
-      return {};
+      return {
+        select: jest.fn().mockReturnValue({
+          eq: jest.fn().mockReturnValue({
+            maybeSingle: jest.fn().mockResolvedValue({ data: null, error: null }),
+          }),
+        }),
+      };
     });
 
     await expect(service.getBalance('user-1')).rejects.toThrow(
@@ -132,11 +151,11 @@ describe('CreditsService', () => {
       insert: jest.fn().mockResolvedValue({ error: null }),
     };
 
-    const icUpdateSpy = jest.fn().mockReturnValue({
+    const ucUpdateSpy = jest.fn().mockReturnValue({
       eq: jest.fn().mockResolvedValue({ error: null }),
     });
 
-    const icMock = {
+    const ucMock = {
       select: jest.fn().mockReturnValue({
         eq: jest.fn().mockReturnValue({
           maybeSingle: jest.fn().mockResolvedValue({
@@ -145,18 +164,27 @@ describe('CreditsService', () => {
           }),
         }),
       }),
-      update: icUpdateSpy,
+      update: ucUpdateSpy,
     };
 
     mockSupabaseClient.from.mockImplementation((table: string) => {
       if (table === 'credit_transactions') return txCheckMock;
-      if (table === 'illustration_credits') return icMock;
-      return {};
+      if (table === 'user_credits') return ucMock;
+      return {
+        select: jest.fn().mockReturnValue({
+          eq: jest.fn().mockReturnValue({
+            maybeSingle: jest.fn().mockResolvedValue({ data: null, error: null }),
+          }),
+        }),
+      };
     });
+
+    // Delete rpc to force manual fallback test
+    delete mockSupabaseClient.rpc;
 
     await service.consumeCredits('user-1', 1, 'ILLUSTRATION_GENERATION', 'ref-100');
 
-    expect(icUpdateSpy).toHaveBeenCalledWith(
+    expect(ucUpdateSpy).toHaveBeenCalledWith(
       expect.objectContaining({ balance: 19 }),
     );
     expect(txCheckMock.insert).toHaveBeenCalledWith(
@@ -186,22 +214,120 @@ describe('CreditsService', () => {
       insert: jest.fn(),
     };
 
-    const icUpdateSpy = jest.fn();
+    const ucUpdateSpy = jest.fn();
 
     mockSupabaseClient.from.mockImplementation((table: string) => {
       if (table === 'credit_transactions') return existingTxMock;
-      if (table === 'illustration_credits') return { update: icUpdateSpy };
-      return {};
+      if (table === 'user_credits') return { update: ucUpdateSpy };
+      return {
+        select: jest.fn().mockReturnValue({
+          eq: jest.fn().mockReturnValue({
+            maybeSingle: jest.fn().mockResolvedValue({ data: null, error: null }),
+          }),
+        }),
+      };
     });
+
+    // Delete rpc to force manual fallback test
+    delete mockSupabaseClient.rpc;
 
     await service.consumeCredits('user-1', 1, 'ILLUSTRATION_GENERATION', 'ref-dup');
 
-    expect(icUpdateSpy).not.toHaveBeenCalled();
+    expect(ucUpdateSpy).not.toHaveBeenCalled();
     expect(existingTxMock.insert).not.toHaveBeenCalled();
   });
 
-  it('no canonical row can use compatibility fallback', async () => {
-    const txMock = {
+  it('hasTransactionForReference correctly verifies existing ledger debit', async () => {
+    mockSupabaseClient.from.mockImplementation((table: string) => {
+      if (table === 'credit_transactions') {
+        return {
+          select: jest.fn().mockReturnValue({
+            eq: jest.fn().mockReturnValue({
+              eq: jest.fn().mockReturnValue({
+                maybeSingle: jest.fn().mockResolvedValue({
+                  data: { id: 'tx-123' },
+                  error: null,
+                }),
+              }),
+            }),
+          }),
+        };
+      }
+      return {};
+    });
+
+    const hasTx = await service.hasTransactionForReference('user-1', 'ref-123');
+    expect(hasTx).toBe(true);
+  });
+
+  it('getUserCreditsBalance returns user_credits exclusively and never queries illustration_credits', async () => {
+    const icSpy = jest.fn();
+    mockSupabaseClient.from.mockImplementation((table: string) => {
+      if (table === 'user_credits') {
+        return {
+          select: jest.fn().mockReturnValue({
+            eq: jest.fn().mockReturnValue({
+              maybeSingle: jest.fn().mockResolvedValue({ data: { balance: 42 }, error: null }),
+            }),
+          }),
+        };
+      }
+      if (table === 'illustration_credits') {
+        icSpy();
+        return {};
+      }
+      return {};
+    });
+
+    const res = await service.getUserCreditsBalance('user-1');
+    expect(res.balance).toBe(42);
+    expect(icSpy).not.toHaveBeenCalled();
+  });
+
+  it('PDF_EXPORT debit consumes user_credits exclusively via RPC', async () => {
+    mockSupabaseClient.rpc.mockResolvedValue({
+      data: [{ success: true, new_balance: 4, message: 'Credits consumed successfully' }],
+      error: null,
+    });
+
+    await service.consumeCredits('user-1', 1, 'PDF_EXPORT', 'story-pdf-1');
+
+    expect(mockSupabaseClient.rpc).toHaveBeenCalledWith(
+      'consume_user_credits',
+      {
+        p_user_id: 'user-1',
+        p_amount: 1,
+        p_type: 'PDF_EXPORT',
+        p_reference_id: 'story-pdf-1',
+      },
+    );
+  });
+
+  it('PDF_EXPORT fails closed if RPC returns error', async () => {
+    mockSupabaseClient.rpc.mockResolvedValue({
+      data: null,
+      error: { message: 'Database transaction failed' },
+    });
+
+    await expect(
+      service.consumeCredits('user-1', 1, 'PDF_EXPORT', 'story-pdf-fail'),
+    ).rejects.toThrow(InternalServerErrorException);
+  });
+
+  it('PDF_EXPORT fails closed if RPC returns success: false', async () => {
+    mockSupabaseClient.rpc.mockResolvedValue({
+      data: [{ success: false, new_balance: 0, message: 'Insufficient credit balance' }],
+      error: null,
+    });
+
+    await expect(
+      service.consumeCredits('user-1', 1, 'PDF_EXPORT', 'story-pdf-fail'),
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  it('PDF_EXPORT fails closed if client.rpc is missing', async () => {
+    delete mockSupabaseClient.rpc;
+    mockSupabaseClient.from.mockImplementation(() => ({
       select: jest.fn().mockReturnValue({
         eq: jest.fn().mockReturnValue({
           eq: jest.fn().mockReturnValue({
@@ -211,81 +337,21 @@ describe('CreditsService', () => {
           }),
         }),
       }),
-      insert: jest.fn().mockResolvedValue({ error: null }),
-    };
+    }));
 
-    const ucUpdateSpy = jest.fn().mockReturnValue({
-      eq: jest.fn().mockResolvedValue({ error: null }),
-    });
-
-    mockSupabaseClient.from.mockImplementation((table: string) => {
-      if (table === 'credit_transactions') return txMock;
-      if (table === 'illustration_credits') {
-        return {
-          select: jest.fn().mockReturnValue({
-            eq: jest.fn().mockReturnValue({
-              maybeSingle: jest.fn().mockResolvedValue({ data: null, error: null }),
-            }),
-          }),
-        };
-      }
-      if (table === 'user_credits') {
-        return {
-          select: jest.fn().mockReturnValue({
-            eq: jest.fn().mockReturnValue({
-              maybeSingle: jest.fn().mockResolvedValue({
-                data: { id: 'uc-1', balance: 10 },
-                error: null,
-              }),
-            }),
-          }),
-          update: ucUpdateSpy,
-        };
-      }
-      return {};
-    });
-
-    const balanceRes = await service.getBalance('user-1');
-    expect(balanceRes.balance).toBe(10);
-
-    await service.consumeCredits('user-1', 1, 'STORY_GENERATION', 'ref-fallback');
-    expect(ucUpdateSpy).toHaveBeenCalledWith(
-      expect.objectContaining({ balance: 9 }),
-    );
+    await expect(
+      service.consumeCredits('user-1', 1, 'PDF_EXPORT', 'story-pdf-fail'),
+    ).rejects.toThrow(InternalServerErrorException);
   });
 
-  it('insufficient real balance still rejects', async () => {
-    mockSupabaseClient.from.mockImplementation((table: string) => {
-      if (table === 'credit_transactions') {
-        return {
-          select: jest.fn().mockReturnValue({
-            eq: jest.fn().mockReturnValue({
-              eq: jest.fn().mockReturnValue({
-                eq: jest.fn().mockReturnValue({
-                  maybeSingle: jest.fn().mockResolvedValue({ data: null, error: null }),
-                }),
-              }),
-            }),
-          }),
-        };
-      }
-      if (table === 'illustration_credits') {
-        return {
-          select: jest.fn().mockReturnValue({
-            eq: jest.fn().mockReturnValue({
-              maybeSingle: jest.fn().mockResolvedValue({
-                data: { user_id: 'user-1', balance: 0 },
-                error: null,
-              }),
-            }),
-          }),
-        };
-      }
-      return {};
+  it('PDF_EXPORT fails with BadRequestException if user_credits balance is insufficient via RPC', async () => {
+    mockSupabaseClient.rpc.mockResolvedValue({
+      data: [{ success: false, new_balance: 0, message: 'Insufficient credit balance' }],
+      error: null,
     });
 
     await expect(
-      service.consumeCredits('user-1', 1, 'ILLUSTRATION_GENERATION', 'ref-fail'),
+      service.consumeCredits('user-1', 1, 'PDF_EXPORT', 'story-pdf-fail'),
     ).rejects.toThrow(BadRequestException);
   });
 });

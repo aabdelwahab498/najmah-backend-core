@@ -100,7 +100,7 @@ describe('StoriesService — Admin Story Credit Bypass & Identity', () => {
 
     await service.saveGeneratedStory(mockUser, 'req-1', mockStory);
 
-    expect(storiesRepository.saveGeneratedStory).toHaveBeenCalledWith('user-normal-1', 'req-1', mockStory);
+    expect(storiesRepository.saveGeneratedStory).toHaveBeenCalledWith('user-normal-1', 'req-1', mockStory, undefined);
     expect(creditsService.getBalance).toHaveBeenCalledWith('user-normal-1');
     expect(creditsService.consumeCredits).toHaveBeenCalledWith(
       'user-normal-1',
@@ -115,7 +115,7 @@ describe('StoriesService — Admin Story Credit Bypass & Identity', () => {
 
     await service.saveGeneratedStory(mockAdmin, 'req-2', mockStory);
 
-    expect(storiesRepository.saveGeneratedStory).toHaveBeenCalledWith('user-admin-1', 'req-2', mockStory);
+    expect(storiesRepository.saveGeneratedStory).toHaveBeenCalledWith('user-admin-1', 'req-2', mockStory, undefined);
     expect(creditsService.getBalance).not.toHaveBeenCalled();
     expect(creditsService.consumeCredits).not.toHaveBeenCalled();
   });

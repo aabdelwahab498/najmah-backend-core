@@ -9,7 +9,7 @@ import {
   Body,
 } from '@nestjs/common';
 import { ChildrenService } from './children.service.js';
-import type {
+import {
   CreateChildProfileDto,
   UpdateChildProfileDto,
 } from './dto/index.js';

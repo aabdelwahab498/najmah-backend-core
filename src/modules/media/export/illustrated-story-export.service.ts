@@ -5,6 +5,7 @@ import {
   NotFoundException,
   InternalServerErrorException,
   BadRequestException,
+  ForbiddenException,
   Inject,
   forwardRef,
 } from '@nestjs/common';
@@ -127,7 +128,7 @@ export class IllustratedStoryExportService {
     // 4. Fetch Media (Illustrations & Audio)
     const { data: media } = await supabase
       .from('story_media')
-      .select('metadata, type, status, url')
+      .select('metadata, type, status, url, updated_at, created_at')
       .eq('story_id', storyId);
 
     const illustrationMedia = media?.find((m) => m.type === 'ILLUSTRATION');
@@ -167,6 +168,7 @@ export class IllustratedStoryExportService {
       audioStatus:
         audioMedia?.status || (story.audio_url ? 'COMPLETED' : 'NONE'),
       illustrationStatus: illustrationMedia?.status || 'NONE',
+      illustrationUpdatedAt: illustrationMedia?.updated_at || illustrationMedia?.created_at,
       mediaMetadata,
     };
   }
@@ -206,14 +208,14 @@ export class IllustratedStoryExportService {
     let downloadUrl: string | undefined = undefined;
     try {
         const supabase = this.supabaseService.getUserClient();
-      const bucket = this.configService.get<string>('EXPORTS_BUCKET', 'story-pdfs');
+      const bucket = this.configService.get<string>('EXPORTS_BUCKET', 'story-exports');
       const ownerId = data.userId || userId;
       const filePath = `${ownerId}/${storyId}/${Date.now()}-${safeTitle}.txt`;
       const { error: uploadErr } = await supabase.storage
         .from(bucket)
         .upload(filePath, Buffer.from(textContent, 'utf-8'), {
           contentType: 'text/plain; charset=utf-8',
-          upsert: true,
+          upsert: false,
         });
 
       if (!uploadErr) {
@@ -244,19 +246,32 @@ export class IllustratedStoryExportService {
     download_url?: string;
     progress?: { completed: number; total: number };
   }> {
-    // Check feature access if subscriptions enabled
+    // 1. Strict feature authorization check
     try {
-      const featureCheck = await this.subscriptionsService.canAccessFeature(userId, 'PDF_EXPORT');
-      if (!featureCheck.allowed) {
-        throw new Error('Feature PDF_EXPORT is not enabled for your plan.');
+      const featureCheck = await this.subscriptionsService.canAccessFeature(
+        userId,
+        'PDF_EXPORT',
+      );
+      if (!featureCheck?.allowed) {
+        throw new ForbiddenException(
+          'Feature PDF_EXPORT is not enabled for your plan.',
+        );
       }
     } catch (e: any) {
-      if (e?.message?.includes('not enabled')) throw e;
+      if (e instanceof ForbiddenException) throw e;
+      if (e?.status === 403 || e?.statusCode === 403) throw e;
+      if (e?.message?.includes('not enabled')) {
+        throw new ForbiddenException(e.message);
+      }
+      this.logger.warn(
+        `Subscription feature check notice for ${userId}: ${e?.message}`,
+      );
     }
 
+    // 2. Fetch Story & Verify Ownership
     const data = await this.getStoryData(storyId, userId);
 
-    // 1. If illustration job does not exist yet, auto-trigger it
+    // 3. Handle Illustration Job Dependencies
     if (data.illustrationStatus === 'NONE') {
       try {
         this.logger.log(
@@ -274,7 +289,6 @@ export class IllustratedStoryExportService {
       };
     }
 
-    // 2. If illustration job is PENDING or PROCESSING, or individual pages are in progress
     const processingPages =
       data.mediaMetadata?.pages?.filter(
         (p) => p.status === 'PENDING' || p.status === 'PROCESSING',
@@ -284,17 +298,27 @@ export class IllustratedStoryExportService {
       data.illustrationStatus === 'PROCESSING' ||
       processingPages.length > 0
     ) {
+      const updatedAt = data.illustrationUpdatedAt
+        ? new Date(data.illustrationUpdatedAt).getTime()
+        : 0;
+      const isStale = updatedAt > 0 && Date.now() - updatedAt > 10 * 60 * 1000;
+      if (isStale) {
+        throw new BadRequestException(
+          'Illustration generation has timed out or stalled. Please retry generating illustrations before exporting PDF.',
+        );
+      }
+
       return {
         status: 'WAITING_FOR_ILLUSTRATIONS',
         progress: {
           completed:
-            data.mediaMetadata?.pages?.filter((p) => p.status === 'COMPLETED').length || 0,
+            data.mediaMetadata?.pages?.filter((p) => p.status === 'COMPLETED')
+              .length || 0,
           total: data.mediaMetadata?.pages?.length || data.pages.length,
         },
       };
     }
 
-    // 3. If illustration job terminally FAILED
     if (data.illustrationStatus === 'FAILED') {
       throw new BadRequestException(
         'Illustration generation failed for this story. Please retry generating illustrations before exporting PDF.',
@@ -305,46 +329,146 @@ export class IllustratedStoryExportService {
       throw new NotFoundException('Story has no content');
     }
 
-    const startTime = Date.now();
+    const supabase = this.supabaseService.getUserClient();
+    const bucket =
+      this.configService.get<string>('EXPORTS_BUCKET') ?? 'story-exports';
+    const ownerId = data.userId || userId;
+
+    // 4. Check if existing completed PDF export already exists (Re-downloading is free)
     try {
-      const ownerId = data.userId || userId;
-      const pdfUrl = await this.pdfExportService.exportStoryPdf(
-        storyId,
-        data.pages,
-        {
-          title: data.title,
-          childName: data.childName,
-          language: data.language,
-          createdAt: data.createdAt,
-          coverImageUrl: data.pages[0]?.imageUrl || null,
-        },
-        ownerId,
-      );
+      const { data: existingPdf } = await supabase
+        .from('story_media')
+        .select('id, url, status, metadata')
+        .eq('story_id', storyId)
+        .eq('type', 'PDF')
+        .eq('status', 'COMPLETED')
+        .maybeSingle();
 
-      try {
-        await this.creditsService.consumeCredits(
-          userId,
-          CREDIT_COSTS.PDF_EXPORT,
-          TRANSACTION_TYPES.PDF_EXPORT,
-          storyId,
-        );
-        this.usageService.trackUsage(userId, USAGE_EVENTS.PDF_EXPORTED, storyId);
-      } catch {
-        /* best effort credit tracking */
+      if (existingPdf) {
+        const existingPath =
+          existingPdf.metadata?.filePath || existingPdf.url;
+        if (existingPath) {
+          const { data: signedData, error: signErr } = await supabase.storage
+            .from(bucket)
+            .createSignedUrl(existingPath, 60 * 60 * 24);
+
+          if (!signErr && signedData?.signedUrl) {
+            this.logger.log(
+              `Reusing existing PDF export for story ${storyId} (${existingPath})`,
+            );
+            return {
+              status: 'COMPLETED',
+              download_url: signedData.signedUrl,
+            };
+          }
+        }
       }
+    } catch (checkErr: any) {
+      this.logger.warn(
+        `Failed to check existing story_media for PDF: ${checkErr?.message}`,
+      );
+    }
 
-      return { status: 'COMPLETED', download_url: pdfUrl };
+
+
+    // 6. Generate and upload PDF
+    const startTime = Date.now();
+    let pdfUrl: string;
+    let filePath: string | undefined;
+
+    try {
+      if (typeof (this.pdfExportService as any).exportStoryPdfDetailed === 'function') {
+        const detailedRes = await (this.pdfExportService as any).exportStoryPdfDetailed(
+          storyId,
+          data.pages,
+          {
+            title: data.title,
+            childName: data.childName,
+            language: data.language,
+            createdAt: data.createdAt,
+            coverImageUrl: data.pages[0]?.imageUrl || null,
+          },
+          ownerId,
+        );
+        pdfUrl = detailedRes.signedUrl;
+        filePath = detailedRes.filePath;
+      } else {
+        pdfUrl = await this.pdfExportService.exportStoryPdf(
+          storyId,
+          data.pages,
+          {
+            title: data.title,
+            childName: data.childName,
+            language: data.language,
+            createdAt: data.createdAt,
+            coverImageUrl: data.pages[0]?.imageUrl || null,
+          },
+          ownerId,
+        );
+      }
+    } catch (genErr: any) {
+      this.logger.error(`PDF generation or upload failed: ${genErr.message}`, genErr);
+      throw genErr;
     } finally {
       this.metricsService.observeFileProcessingDuration(
         (Date.now() - startTime) / 1000,
       );
     }
+
+
+
+    // 8. Persist completed PDF export information in story_media
+    const storedPath = filePath || `${ownerId}/${storyId}/story.pdf`;
+    try {
+      const { error: rpcErr } = await supabase.rpc('upsert_pdf_story_media', {
+        p_story_id: storyId,
+        p_url: storedPath,
+        p_metadata: {
+          filePath: storedPath,
+          exportedAt: new Date().toISOString(),
+          pageCount: data.pages.length,
+          title: data.title,
+        }
+      });
+
+      if (rpcErr) {
+        throw new Error(rpcErr.message);
+      }
+    } catch (persistErr: any) {
+      this.logger.error(`Failed to persist PDF record in story_media: ${persistErr?.message}`);
+      throw new InternalServerErrorException(`Story media persistence failed: ${persistErr?.message}`);
+    }
+
+    // 9. Track usage event
+    this.usageService.trackUsage(userId, USAGE_EVENTS.PDF_EXPORTED, storyId);
+
+    return { status: 'COMPLETED', download_url: pdfUrl };
   }
 
-  async exportStoryAudio(
+    async exportStoryAudio(
     storyId: string,
     userId: string,
   ): Promise<{ status: string; download_url: string | null; filename: string }> {
+    // 1. Strict feature authorization check
+    try {
+      const featureCheck = await this.subscriptionsService.canAccessFeature(
+        userId,
+        'AUDIO_NARRATION',
+      );
+      if (!featureCheck?.allowed) {
+        throw new ForbiddenException(
+          'Feature AUDIO_NARRATION is not enabled for your plan.',
+        );
+      }
+    } catch (e: any) {
+      if (e instanceof ForbiddenException) throw e;
+      if (e?.status === 403 || e?.statusCode === 403) throw e;
+      if (e?.message?.includes('not enabled')) {
+        throw new ForbiddenException(e.message);
+      }
+      throw e;
+    }
+
     const data = await this.getStoryData(storyId, userId);
 
     const safeTitle =
@@ -455,14 +579,14 @@ export class IllustratedStoryExportService {
       const zipBuffer = await zip.generateAsync({ type: 'nodebuffer' });
 
         const supabase = this.supabaseService.getUserClient();
-      const bucket = this.configService.get<string>('EXPORTS_BUCKET', 'story-pdfs');
+      const bucket = this.configService.get<string>('EXPORTS_BUCKET', 'story-exports');
       const ownerId = data.userId || userId;
       const filePath = `${ownerId}/${storyId}/${Date.now()}-bundle.zip`;
       const { error: uploadErr } = await supabase.storage
         .from(bucket)
         .upload(filePath, zipBuffer, {
           contentType: 'application/zip',
-          upsert: true,
+          upsert: false,
         });
 
       if (uploadErr) {

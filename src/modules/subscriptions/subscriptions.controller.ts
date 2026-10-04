@@ -2,6 +2,7 @@ import { Controller, Get } from '@nestjs/common';
 import {
   SubscriptionsService,
   UserSubscription,
+  CORE_FEATURES,
 } from './subscriptions.service.js';
 import { CurrentUser } from '../rbac/decorators/current-user.decorator.js';
 import type { UserContext } from '../rbac/interfaces/user-context.interface.js';
@@ -24,16 +25,14 @@ export class SubscriptionsController {
     const sub = await this.subscriptionsService.getUserSubscription(user.id);
     const featureMap: Record<string, boolean> = {};
 
-    // We assume these are the core features we care about returning
-    const allFeatures = [
-      'STORY_GENERATION',
-      'ILLUSTRATION_GENERATION',
-      'PDF_EXPORT',
-      'REGENERATE_ILLUSTRATION',
-    ];
+    // Initialize all core features to false to ensure a consistent response contract
+    for (const f of CORE_FEATURES) {
+      featureMap[f] = false;
+    }
 
-    for (const f of allFeatures) {
-      featureMap[f] = sub.features.includes(f);
+    // Set granted features from the canonical subscription response to true
+    for (const f of sub.features) {
+      featureMap[f] = true;
     }
 
     return featureMap;

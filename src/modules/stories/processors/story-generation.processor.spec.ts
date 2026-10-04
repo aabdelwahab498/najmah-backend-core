@@ -73,6 +73,7 @@ describe('StoryGenerationProcessor', () => {
       'user-1',
       'req-2',
       'failed',
+      { useWorkerClient: true }
     );
   });
 
@@ -105,7 +106,7 @@ describe('StoryGenerationProcessor', () => {
 
     const err = await processor.process(mockJob).catch((e) => e);
     expect(err).toBeInstanceOf(UnrecoverableError);
-    expect(mockRepository.updateStatus).toHaveBeenCalledWith('user-1', 'req-4', 'failed');
+    expect(mockRepository.updateStatus).toHaveBeenCalledWith('user-1', 'req-4', 'failed', { useWorkerClient: true });
   });
 
   it('passes markFailedOnError=true on the final attempt', async () => {

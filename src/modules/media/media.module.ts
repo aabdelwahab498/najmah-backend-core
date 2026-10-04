@@ -19,6 +19,7 @@ import { CreditsModule } from '../credits/credits.module.js';
 import { UsageModule } from '../usage/usage.module.js';
 import { SubscriptionsModule } from '../subscriptions/subscriptions.module.js';
 import { RbacModule } from '../rbac/rbac.module.js';
+import { JobsModule } from '../../common/jobs/jobs.module.js';
 
 // Audio Components
 import { AudioController } from './audio.controller.js';
@@ -31,7 +32,7 @@ import { StoryMediaProcessor } from './processors/story-media.processor.js';
 import { StoryExportProcessor } from './processors/story-export.processor.js';
 
 @Module({
-  imports: [CreditsModule, UsageModule, SubscriptionsModule, RbacModule],
+  imports: [CreditsModule, UsageModule, SubscriptionsModule, RbacModule, JobsModule],
   controllers: [MediaController, AudioController],
   providers: [
     MediaService,

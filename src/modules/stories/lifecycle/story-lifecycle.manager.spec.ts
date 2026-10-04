@@ -69,6 +69,7 @@ describe('StoryLifecycleManager', () => {
         mockUser,
         mockRequestId,
         StoryStatus.QUEUED,
+        undefined,
       );
       expect(events.emitQueued).toHaveBeenCalledWith(
         expect.objectContaining({

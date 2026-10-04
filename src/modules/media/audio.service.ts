@@ -1,8 +1,9 @@
-import { Injectable, Logger, NotFoundException, HttpException, HttpStatus } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, HttpException, HttpStatus, ForbiddenException, Optional, Inject } from '@nestjs/common';
 import { SupabaseService } from '../../supabase/supabase.service.js';
 import { AudioProviderFactory } from './providers/audio/audio-provider.factory.js';
 import { MetricsService } from '../metrics/metrics.service.js';
 import { RequestContext } from '../../common/middleware/request-context.js';
+import { SubscriptionsService } from '../subscriptions/subscriptions.service.js';
 
 @Injectable()
 export class AudioService {
@@ -12,6 +13,10 @@ export class AudioService {
     private readonly supabaseService: SupabaseService,
     private readonly providerFactory: AudioProviderFactory,
     private readonly metricsService: MetricsService,
+    private readonly subscriptionsService: SubscriptionsService,
+    @Optional()
+    @Inject('JobDispatcher')
+    private readonly jobDispatcher?: any,
   ) {}
 
   private async resolveStory(storyId: string) {
@@ -53,7 +58,25 @@ export class AudioService {
     return null;
   }
 
-  async generateNarration(storyId: string) {
+  private resolveVoice(voice?: string, character?: string): string {
+    const supportedVoices = [
+      'en-US-AriaNeural',
+      'en-US-GuyNeural',
+      'en-US-JennyNeural',
+      'en-GB-SoniaNeural'
+    ];
+
+    if (voice && supportedVoices.includes(voice)) {
+      return voice;
+    }
+
+    if (character === 'wizard') return 'en-US-GuyNeural';
+    
+    // fairy, dragon, robot, alien, missing -> female default
+    return 'en-US-AriaNeural';
+  }
+
+  async generateNarration(storyId: string, options?: { character?: string; voice?: string }) {
     const supabase = this.supabaseService.getUserClient();
 
     // 1. Verify story exists via canonical-first lookup
@@ -62,26 +85,65 @@ export class AudioService {
       throw new NotFoundException(`Story with ID ${storyId} not found`);
     }
 
+    // 1b. Verify entitlement
+    const featureCheck = await this.subscriptionsService.canAccessFeature(
+      story.user_id,
+      'AUDIO_NARRATION',
+    );
+    if (!featureCheck?.allowed) {
+      throw new ForbiddenException(
+        'Feature AUDIO_NARRATION is not enabled for your plan.',
+      );
+    }
+
     // 2. Check if there's already a narration job
     const { data: existingMedia } = await supabase
       .from('story_media')
-      .select('id, status')
+      .select('id, status, metadata')
       .eq('story_id', storyId)
       .eq('type', 'AUDIO')
       .maybeSingle();
 
     let mediaId: string;
+    let resolvedVoice: string;
+    let resolvedCharacter: string | undefined;
+    let currentMetadata: any = {};
 
     if (existingMedia) {
       if (['PENDING', 'PROCESSING'].includes(existingMedia.status)) {
         return { mediaId: existingMedia.id, status: existingMedia.status };
       }
       mediaId = existingMedia.id;
+      
+      const existingMeta = (existingMedia.metadata as any) || {};
+
+      if (options && (options.voice || options.character)) {
+        resolvedVoice = this.resolveVoice(options.voice, options.character);
+        resolvedCharacter = options.character;
+      } else {
+        resolvedVoice = existingMeta.voice || this.resolveVoice(undefined, existingMeta.character);
+        resolvedCharacter = existingMeta.character;
+      }
+
+      currentMetadata = { ...existingMeta, voice: resolvedVoice, ...(resolvedCharacter && { character: resolvedCharacter }) };
+
       await supabase
         .from('story_media')
-        .update({ status: 'PENDING', updated_at: new Date().toISOString() })
+        .update({ 
+          status: 'PENDING', 
+          updated_at: new Date().toISOString(),
+          metadata: currentMetadata
+        })
         .eq('id', mediaId);
     } else {
+      resolvedVoice = this.resolveVoice(options?.voice, options?.character);
+      resolvedCharacter = options?.character;
+
+      currentMetadata = {
+        voice: resolvedVoice,
+        ...(resolvedCharacter && { character: resolvedCharacter })
+      };
+
       // Create new story_media record
       const { data: newMedia, error: insertError } = await supabase
         .from('story_media')
@@ -90,7 +152,7 @@ export class AudioService {
           type: 'AUDIO',
           provider: this.providerFactory.getProvider().name,
           status: 'PENDING',
-          metadata: {},
+          metadata: currentMetadata,
         })
         .select()
         .single();
@@ -111,8 +173,18 @@ export class AudioService {
       mediaId = newMedia.id;
     }
 
-    // 3. Trigger fire-and-forget background generation
-    void this.processAudioGeneration(mediaId, storyId, story);
+    // 3. Trigger background generation
+    if (this.jobDispatcher) {
+      await this.jobDispatcher.dispatch('audio-generation', {
+        type: 'audio-generation',
+        storyId,
+        mediaId,
+        userId: story.user_id,
+        options,
+      });
+    } else {
+      void this.processAudioGeneration(mediaId, storyId, story, resolvedVoice, currentMetadata);
+    }
 
     return {
       mediaId,
@@ -160,8 +232,8 @@ export class AudioService {
     };
   }
 
-  async retryNarration(storyId: string) {
-    return this.generateNarration(storyId);
+  async retryNarration(storyId: string, options?: { character?: string; voice?: string }) {
+    return this.generateNarration(storyId, options);
   }
 
   async deleteNarration(storyId: string) {
@@ -183,7 +255,26 @@ export class AudioService {
     return { success: true };
   }
 
-  private async processAudioGeneration(mediaId: string, storyId: string, story: any) {
+  async processAudioJob(mediaId: string, storyId: string, options?: { character?: string; voice?: string }) {
+    const story = await this.resolveStory(storyId);
+    if (!story) {
+      throw new Error(`Story ${storyId} not found for audio processing`);
+    }
+
+    const supabase = this.supabaseService.getUserClient();
+    const { data: media } = await supabase
+      .from('story_media')
+      .select('metadata')
+      .eq('id', mediaId)
+      .maybeSingle();
+
+    const currentMetadata = (media?.metadata as any) || {};
+    const resolvedVoice = currentMetadata.voice || this.resolveVoice(options?.voice, options?.character);
+
+    return this.processAudioGeneration(mediaId, storyId, story, resolvedVoice, currentMetadata);
+  }
+
+  private async processAudioGeneration(mediaId: string, storyId: string, story: any, resolvedVoice?: string, currentMetadata?: any) {
     const supabase = this.supabaseService.getUserClient();
     try {
       await supabase
@@ -217,7 +308,7 @@ export class AudioService {
       const startTime = Date.now();
       let audioUrl: string;
       try {
-        audioUrl = await provider.generate(storyId, { text, language });
+        audioUrl = await provider.generate(storyId, { text, language, voice: resolvedVoice });
       } finally {
         this.metricsService.observeFileProcessingDuration(
           (Date.now() - startTime) / 1000,
@@ -250,7 +341,7 @@ export class AudioService {
         .from('story_media')
         .update({
           status: 'FAILED',
-          metadata: { error: error.message },
+          metadata: { ...(currentMetadata || {}), error: error.message },
           updated_at: new Date().toISOString(),
         })
         .eq('id', mediaId);
@@ -262,9 +353,23 @@ export class AudioService {
     language: string,
     character?: string,
     userToken?: string,
+    userId?: string,
   ) {
     const supabase = this.supabaseService.getUserClient();
     const token = userToken || RequestContext.authToken;
+
+    if (userId) {
+      const featureCheck = await this.subscriptionsService.canAccessFeature(
+        userId,
+        'AUDIO_NARRATION',
+      );
+      if (!featureCheck?.allowed) {
+        throw new ForbiddenException(
+          'Feature AUDIO_NARRATION is not enabled for your plan.',
+        );
+      }
+    }
+
     const headers: Record<string, string> = {};
     if (token) {
       headers['Authorization'] = `Bearer ${token}`;

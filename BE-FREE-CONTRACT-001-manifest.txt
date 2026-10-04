@@ -1,0 +1,10 @@
+SOURCE_HEAD=db6f67fd76742e26736e56ed240596e2d7d61584
+
+SHA256 Hashes:
+BE-FREE-CONTRACT-001-isolated.patch: 0e207ae8a0f4a19dbd912fb5bca0746ab3eb41d3f3e97881917d565bf055aa6e
+src/modules/subscriptions/subscriptions.service.ts: c45660d88750861de75742f3d076ec5c0f571681fdc7505548d77efe49a5d718
+src/modules/subscriptions/subscriptions.service.spec.ts: cf3580e6ade1575c4c2b269fcbe41d5cecdba4b9317cc2c8a091efc15c0bfaef
+src/modules/subscriptions/staging-plans-integration.spec.ts: 51ba4eb37870bda6b07c76281ad4e237b3db06e693f8a0c28c8501ab93a4e09f
+
+Previously Verified Compiled Artifact Hash:
+subscriptions.service.js: d5203fa4e113f4081330e96cb5a4723bf46088d918df84d454262f311f03bb16

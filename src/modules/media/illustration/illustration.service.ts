@@ -57,8 +57,17 @@ export class IllustrationService {
         throw new Error(`Failed to fetch story ${storyId}`);
       }
 
-      // 2. Extract scenes
-      const scenes = this.sceneExtractor.extractScenes(storyPages);
+      // 2. Check for existing Character Bibles, or create them
+      let characters = await this.characterService.getCharacters(storyId);
+      if (characters.length === 0) {
+        characters = await this.characterService.extractAndSeedCharacters(
+          storyId,
+          storyPages,
+        );
+      }
+
+      // 3. Extract scenes with character context
+      const scenes = this.sceneExtractor.extractScenes(storyPages, characters);
       if (scenes.length === 0) {
         this.logger.warn(
           `[ILLUSTRATION:${storyId}] No scenes extracted. Generating generic cover.`,
@@ -67,19 +76,10 @@ export class IllustrationService {
         scenes.push({
           pageNumber: 0,
           sceneDescription: 'A generic magical story cover',
-          characters: [],
+          characters: characters.map((c) => c.characterName),
           environment: 'Magical environment',
           emotion: 'Happy',
         });
-      }
-
-      // 3. Check for existing Character Bibles, or create them
-      let characters = await this.characterService.getCharacters(storyId);
-      if (characters.length === 0) {
-        characters = await this.characterService.extractAndSeedCharacters(
-          storyId,
-          storyPages,
-        );
       }
 
       // 4. Generate illustrations for all scenes
@@ -142,7 +142,8 @@ export class IllustrationService {
         pages = pages.filter((p: any) => p.pageNumber !== scene.pageNumber);
 
         try {
-          const prompt = this.promptBuilder.buildPrompt(scene, characters);
+          const promptObj = this.promptBuilder.buildPrompt(scene, characters);
+          const prompt = this.promptBuilder.compileToString(promptObj);
           const pageMetadata = {
             ...metadata,
             storyId,
@@ -171,57 +172,96 @@ export class IllustrationService {
             const uploadSecret =
               this.mediaConfig.getIllustrationUploadSecret();
 
-            if (!uploadSecret) {
-              throw new Error(
-                'VPS_ILLUSTRATION_UPLOAD_SECRET is not configured',
-              );
-            }
+            if (uploadSecret) {
+              const contentType = result.mimeType || 'image/png';
 
-            const contentType = result.mimeType || 'image/png';
-
-            const uploadResponse = await fetch(
-              this.mediaConfig.getIllustrationUploadUrl(),
-              {
-                method: 'POST',
-                headers: {
-                  'X-Najmah-Worker-Secret': uploadSecret,
-                  'X-Story-Id': storyId,
-                  'X-Page-Number': String(scene.pageNumber),
-                  'Content-Type': contentType,
+              const uploadResponse = await fetch(
+                this.mediaConfig.getIllustrationUploadUrl(),
+                {
+                  method: 'POST',
+                  headers: {
+                    'X-Najmah-Worker-Secret': uploadSecret,
+                    'X-Story-Id': storyId,
+                    'X-Page-Number': String(scene.pageNumber),
+                    'Content-Type': contentType,
+                  },
+                  body: buffer,
+                  signal: AbortSignal.timeout(30000),
                 },
-                body: buffer,
-                signal: AbortSignal.timeout(30000),
-              },
-            );
-
-            const responseText = await uploadResponse.text();
-            let uploadResult: any;
-
-            try {
-              uploadResult = responseText ? JSON.parse(responseText) : {};
-            } catch {
-              throw new Error(
-                `Illustration upload bridge returned invalid JSON (HTTP ${uploadResponse.status})`,
               );
-            }
 
-            if (!uploadResponse.ok) {
-              throw new Error(
-                `Illustration upload bridge failed (HTTP ${uploadResponse.status}): ${uploadResult?.error || 'unknown error'}`,
-              );
-            }
+              const responseText = await uploadResponse.text();
+              let uploadResult: any;
 
-            if (
-              uploadResult?.ok !== true ||
-              typeof uploadResult?.imageUrl !== 'string' ||
-              !uploadResult.imageUrl.startsWith('http')
-            ) {
-              throw new Error(
-                'Illustration upload bridge returned no valid imageUrl',
-              );
-            }
+              try {
+                uploadResult = responseText ? JSON.parse(responseText) : {};
+              } catch {
+                throw new Error(
+                  `Illustration upload bridge returned invalid JSON (HTTP ${uploadResponse.status})`,
+                );
+              }
 
-            pageImageUrl = uploadResult.imageUrl;
+              if (!uploadResponse.ok) {
+                throw new Error(
+                  `Illustration upload bridge failed (HTTP ${uploadResponse.status}): ${uploadResult?.error || 'unknown error'}`,
+                );
+              }
+
+              if (
+                uploadResult?.ok !== true ||
+                typeof uploadResult?.imageUrl !== 'string' ||
+                !uploadResult.imageUrl.startsWith('http')
+              ) {
+                throw new Error(
+                  'Illustration upload bridge returned no valid imageUrl',
+                );
+              }
+
+              pageImageUrl = uploadResult.imageUrl;
+            } else {
+              // Direct Supabase Storage upload fallback for isolated/test environments
+              const bucket = this.mediaConfig.getIllustrationsBucket();
+              const ext =
+                result.mimeType === 'image/jpeg'
+                  ? 'jpg'
+                  : result.mimeType === 'image/webp'
+                    ? 'webp'
+                    : 'png';
+              const filePath = `${storyId}/page_${scene.pageNumber}_${Date.now()}.${ext}`;
+
+              const { error: storageError } = await supabase.storage
+                .from(bucket)
+                .upload(filePath, buffer, {
+                  contentType: result.mimeType || 'image/jpeg',
+                  upsert: true,
+                });
+
+              if (storageError) {
+                throw new Error(
+                  `Direct storage upload failed for page ${scene.pageNumber}: ${storageError.message}`,
+                );
+              }
+
+              const { data: publicUrlData } = supabase.storage
+                .from(bucket)
+                .getPublicUrl(filePath);
+
+              let resolvedUrl: string | undefined = publicUrlData?.publicUrl;
+              if (!resolvedUrl || resolvedUrl.length === 0) {
+                const { data: signedData } = await supabase.storage
+                  .from(bucket)
+                  .createSignedUrl(filePath, 60 * 60 * 24 * 7);
+                resolvedUrl = signedData?.signedUrl;
+              }
+
+              if (!resolvedUrl) {
+                throw new Error(
+                  `Failed to retrieve public or signed URL for page ${scene.pageNumber}`,
+                );
+              }
+
+              pageImageUrl = resolvedUrl;
+            }
           }
 
           if (!pageImageUrl) {

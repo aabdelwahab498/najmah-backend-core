@@ -5,6 +5,7 @@ export interface RequestStore {
   traceId: string;
   userId?: string;
   authToken?: string;
+  isWorkerContext?: boolean;
 }
 
 export class RequestContext {
@@ -46,5 +47,9 @@ export class RequestContext {
     if (store) {
       store.authToken = token;
     }
+  }
+
+  static get isWorkerContext(): boolean {
+    return !!this.getStore()?.isWorkerContext;
   }
 }

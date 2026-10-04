@@ -69,11 +69,26 @@ export class SupabaseService implements OnModuleInit {
    * Uses caller JWT from parameter or RequestContext.authToken.
    */
   getUserClient(userJwt?: string): SupabaseClient {
+    if (RequestContext.isWorkerContext) {
+      return this.getWorkerClient();
+    }
+
     const token = userJwt || RequestContext.authToken;
     if (!token) {
       return this.client;
     }
+    return this.createClientWithToken(token);
+  }
 
+  /**
+   * Explicit trusted-server client for background workers only.
+   * This does NOT rely on implicit token fallback.
+   */
+  getWorkerClient(): SupabaseClient {
+    return this.getAdminClient();
+  }
+
+  private createClientWithToken(token: string): SupabaseClient {
     const url = this.configService.getOrThrow<string>('SUPABASE_URL');
     const anonKey = this.configService.getOrThrow<string>('SUPABASE_ANON_KEY');
 

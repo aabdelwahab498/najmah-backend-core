@@ -80,8 +80,8 @@ export const EnvSchema = z.object({
   AUDIO_BUCKET: z.string().default('story-audio'),
   AVATARS_BUCKET: z.string().default('avatars'),
   COVERS_BUCKET: z.string().default('covers'),
-  EXPORTS_BUCKET: z.string().default('story-pdfs'),
-  STORAGE_BUCKETS: z.string().default('story-images,story-audio,avatars,covers,story-pdfs'),
+  EXPORTS_BUCKET: z.string().default('story-exports'),
+  STORAGE_BUCKETS: z.string().default('story-images,story-audio,avatars,covers,story-exports,story-pdfs'),
   MASTER_ENCRYPTION_KEY: z
     .string()
     .regex(/^[0-9a-fA-F]{64}$/, 'MASTER_ENCRYPTION_KEY must be a 64-character hex string')

@@ -9,6 +9,7 @@ export interface Scene {
 }
 
 export interface StructuredPrompt {
+  action?: string;
   style: string;
   characters: string;
   environment: string;

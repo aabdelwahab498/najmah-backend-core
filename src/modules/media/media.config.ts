@@ -64,6 +64,6 @@ export class MediaConfigService {
   }
 
   getExportsBucket(): string {
-    return this.configService.get<string>('EXPORTS_BUCKET') ?? 'story-pdfs';
+    return this.configService.get<string>('EXPORTS_BUCKET') ?? 'story-exports';
   }
 }

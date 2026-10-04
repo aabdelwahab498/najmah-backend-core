@@ -38,7 +38,7 @@ describe('SubscriptionsController', () => {
   });
 
   describe('getFeatures', () => {
-    it('should return a boolean map of features', async () => {
+    it('should return a boolean map of features with AUDIO_NARRATION absent (false)', async () => {
       const mockSub = {
         plan: 'FREE',
         status: 'ACTIVE',
@@ -53,7 +53,44 @@ describe('SubscriptionsController', () => {
         ILLUSTRATION_GENERATION: true,
         PDF_EXPORT: false,
         REGENERATE_ILLUSTRATION: false,
+        AUDIO_NARRATION: false,
       });
+    });
+
+    it('should return AUDIO_NARRATION=true when present in canonical features, preserving others', async () => {
+      const mockSub = {
+        plan: 'free', // testing that tier doesn't matter
+        status: 'ACTIVE',
+        features: ['STORY_GENERATION', 'AUDIO_NARRATION'],
+        limits: {},
+      };
+      jest.spyOn(service, 'getUserSubscription').mockResolvedValue(mockSub);
+
+      const result = await controller.getFeatures({ id: 'user-1' } as any);
+      expect(result).toEqual({
+        STORY_GENERATION: true,
+        ILLUSTRATION_GENERATION: false,
+        PDF_EXPORT: false,
+        REGENERATE_ILLUSTRATION: false,
+        AUDIO_NARRATION: true,
+      });
+      // getUserSubscription is the canonical source
+      expect(service.getUserSubscription).toHaveBeenCalledWith('user-1');
+    });
+
+    it('should include arbitrary non-core features returned by the DB', async () => {
+      const mockSub = {
+        plan: 'PREMIUM',
+        status: 'ACTIVE',
+        features: ['STORY_GENERATION', 'NEW_FUTURE_FEATURE'],
+        limits: {},
+      };
+      jest.spyOn(service, 'getUserSubscription').mockResolvedValue(mockSub);
+
+      const result = await controller.getFeatures({ id: 'user-1' } as any);
+      expect(result.STORY_GENERATION).toBe(true);
+      expect(result.NEW_FUTURE_FEATURE).toBe(true);
+      expect(result.AUDIO_NARRATION).toBe(false);
     });
   });
 });

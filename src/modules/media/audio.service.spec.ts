@@ -3,13 +3,15 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { AudioService } from './audio.service.js';
 import { SupabaseService } from '../../supabase/supabase.service.js';
 import { AudioProviderFactory } from './providers/audio/audio-provider.factory.js';
-import { NotFoundException } from '@nestjs/common';
+import { NotFoundException, ForbiddenException } from '@nestjs/common';
 import { MetricsService } from '../metrics/metrics.service.js';
+import { SubscriptionsService } from '../subscriptions/subscriptions.service.js';
 
 describe('AudioService', () => {
   let service: AudioService;
   let supabaseService: SupabaseService;
   let providerFactory: AudioProviderFactory;
+  let subscriptionsService: SubscriptionsService;
 
   const mockSupabaseClient = {
     from: jest.fn().mockReturnThis(),
@@ -34,6 +36,10 @@ describe('AudioService', () => {
     getProvider: jest.fn().mockReturnValue(mockAudioProvider),
   };
 
+  const mockSubscriptionsService = {
+    canAccessFeature: jest.fn().mockResolvedValue({ allowed: true }),
+  };
+
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -55,12 +61,17 @@ describe('AudioService', () => {
             observeFileProcessingDuration: jest.fn(),
           },
         },
+        {
+          provide: SubscriptionsService,
+          useValue: mockSubscriptionsService,
+        },
       ],
     }).compile();
 
     service = module.get<AudioService>(AudioService);
     supabaseService = module.get<SupabaseService>(SupabaseService);
     providerFactory = module.get<AudioProviderFactory>(AudioProviderFactory);
+    subscriptionsService = module.get<SubscriptionsService>(SubscriptionsService);
 
     jest.clearAllMocks();
   });
@@ -114,9 +125,159 @@ describe('AudioService', () => {
       expect(mockAudioProvider.generate).toHaveBeenCalledWith('story-1', {
         text: 'Once upon a time',
         language: 'en',
+        voice: 'en-US-AriaNeural',
       });
     });
+
+    it('should use en-US-GuyNeural for wizard character', async () => {
+      mockSupabaseClient.maybeSingle
+        .mockResolvedValueOnce({ data: { id: 'story-1', pages: ['Hello'] }, error: null })
+        .mockResolvedValueOnce({ data: { user_id: 'u1', language: 'en' }, error: null }) // story_requests
+        .mockResolvedValueOnce({ data: null, error: null }); // existingMedia
+      mockSupabaseClient.single.mockResolvedValueOnce({ data: { id: 'm-1' }, error: null });
+
+      await service.generateNarration('story-1', { character: 'wizard' });
+      await new Promise(r => setTimeout(r, 10));
+
+      expect(mockAudioProvider.generate).toHaveBeenCalledWith('story-1', {
+        text: 'Hello',
+        language: 'en',
+        voice: 'en-US-GuyNeural',
+      });
+      // Verify metadata write
+      expect(mockSupabaseClient.insert).toHaveBeenCalledWith(expect.objectContaining({
+        metadata: expect.objectContaining({ voice: 'en-US-GuyNeural', character: 'wizard' })
+      }));
+    });
+
+    it('should use en-US-AriaNeural for fairy, dragon, robot, alien', async () => {
+      const cases = ['fairy', 'dragon', 'robot', 'alien', 'unknown'];
+      for (const char of cases) {
+        jest.clearAllMocks();
+        mockSupabaseClient.maybeSingle
+          .mockResolvedValueOnce({ data: { id: 'story-1', pages: ['Hello'] }, error: null })
+          .mockResolvedValueOnce({ data: { user_id: 'u1', language: 'en' }, error: null }) // story_requests
+          .mockResolvedValueOnce({ data: null, error: null }); // existingMedia
+        mockSupabaseClient.single.mockResolvedValueOnce({ data: { id: 'm-1' }, error: null });
+
+        await service.generateNarration('story-1', { character: char });
+        await new Promise(r => setTimeout(r, 10));
+
+        expect(mockAudioProvider.generate).toHaveBeenCalledWith('story-1', {
+          text: 'Hello',
+          language: 'en',
+          voice: 'en-US-AriaNeural',
+        });
+      }
+    });
+
+    it('should preserve explicit supported voice', async () => {
+      jest.clearAllMocks();
+      mockSupabaseClient.maybeSingle
+        .mockResolvedValueOnce({ data: { id: 'story-1', pages: ['Hello'] }, error: null })
+        .mockResolvedValueOnce({ data: { user_id: 'u1', language: 'en' }, error: null }) // story_requests
+        .mockResolvedValueOnce({ data: null, error: null }); // existingMedia
+      mockSupabaseClient.single.mockResolvedValueOnce({ data: { id: 'm-1' }, error: null });
+
+      await service.generateNarration('story-1', { voice: 'en-US-JennyNeural', character: 'wizard' });
+      await new Promise(r => setTimeout(r, 10));
+
+      expect(mockAudioProvider.generate).toHaveBeenCalledWith('story-1', {
+        text: 'Hello',
+        language: 'en',
+        voice: 'en-US-JennyNeural',
+      });
+    });
+
+    it('should fallback to character/default if explicit voice is invalid', async () => {
+      jest.clearAllMocks();
+      mockSupabaseClient.maybeSingle
+        .mockResolvedValueOnce({ data: { id: 'story-1', pages: ['Hello'] }, error: null })
+        .mockResolvedValueOnce({ data: { user_id: 'u1', language: 'en' }, error: null }) // story_requests
+        .mockResolvedValueOnce({ data: null, error: null }); // existingMedia
+      mockSupabaseClient.single.mockResolvedValueOnce({ data: { id: 'm-1' }, error: null });
+
+      await service.generateNarration('story-1', { voice: 'invalid-voice', character: 'wizard' });
+      await new Promise(r => setTimeout(r, 10));
+
+      expect(mockAudioProvider.generate).toHaveBeenCalledWith('story-1', {
+        text: 'Hello',
+        language: 'en',
+        voice: 'en-US-GuyNeural', // fallback to wizard
+      });
+    });
+
+    it('retry should reuse stored voice from metadata if no options passed', async () => {
+      jest.clearAllMocks();
+      mockSupabaseClient.maybeSingle
+        .mockResolvedValueOnce({ data: { id: 'story-1', pages: ['Hello'] }, error: null })
+        .mockResolvedValueOnce({ data: { user_id: 'u1', language: 'en' }, error: null }) // story_requests
+        .mockResolvedValueOnce({ 
+          data: { id: 'm-1', status: 'FAILED', metadata: { voice: 'en-GB-SoniaNeural', character: 'fairy' } }, 
+          error: null 
+        });
+
+      await service.retryNarration('story-1'); // empty body
+      await new Promise(r => setTimeout(r, 10));
+
+      expect(mockAudioProvider.generate).toHaveBeenCalledWith('story-1', {
+        text: 'Hello',
+        language: 'en',
+        voice: 'en-GB-SoniaNeural',
+      });
+    });
+
+    it('should reject generation and not call provider if user lacks AUDIO_NARRATION entitlement', async () => {
+      jest.clearAllMocks();
+      mockSupabaseClient.maybeSingle
+        .mockResolvedValueOnce({ data: { id: 'story-1', pages: ['Hello'] }, error: null })
+        .mockResolvedValueOnce({ data: { user_id: 'u1', language: 'en' }, error: null }); // story_requests
+      
+      mockSubscriptionsService.canAccessFeature.mockResolvedValueOnce({ allowed: false, reason: 'Plan does not include audio' });
+
+      await expect(service.generateNarration('story-1')).rejects.toThrow(ForbiddenException);
+      
+      expect(mockSubscriptionsService.canAccessFeature).toHaveBeenCalledWith('u1', 'AUDIO_NARRATION');
+      expect(mockSupabaseClient.insert).not.toHaveBeenCalled();
+      expect(mockSupabaseClient.update).not.toHaveBeenCalled();
+      expect(mockAudioProvider.generate).not.toHaveBeenCalled();
+    });
+
+    it('should reject retry and not call provider if user lacks AUDIO_NARRATION entitlement', async () => {
+      jest.clearAllMocks();
+      mockSupabaseClient.maybeSingle
+        .mockResolvedValueOnce({ data: { id: 'story-1', pages: ['Hello'] }, error: null })
+        .mockResolvedValueOnce({ data: { user_id: 'u1', language: 'en' }, error: null }); // story_requests
+      
+      mockSubscriptionsService.canAccessFeature.mockResolvedValueOnce({ allowed: false });
+
+      await expect(service.retryNarration('story-1')).rejects.toThrow(ForbiddenException);
+      
+      expect(mockSubscriptionsService.canAccessFeature).toHaveBeenCalledWith('u1', 'AUDIO_NARRATION');
+      expect(mockSupabaseClient.insert).not.toHaveBeenCalled();
+      expect(mockAudioProvider.generate).not.toHaveBeenCalled();
+    });
+
+    it('should preserve voice and character metadata on provider failure', async () => {
+      jest.clearAllMocks();
+      mockSupabaseClient.maybeSingle
+        .mockResolvedValueOnce({ data: { id: 'story-1', pages: ['Hello'] }, error: null })
+        .mockResolvedValueOnce({ data: { user_id: 'u1', language: 'en' }, error: null })
+        .mockResolvedValueOnce({ data: null, error: null }); // no existing media
+
+      mockSupabaseClient.single.mockResolvedValueOnce({ data: { id: 'm-1' }, error: null });
+      mockAudioProvider.generate.mockRejectedValueOnce(new Error('TTS failed'));
+
+      await service.generateNarration('story-1', { character: 'wizard' });
+      await new Promise(r => setTimeout(r, 10)); // wait for background
+
+      expect(mockSupabaseClient.update).toHaveBeenCalledWith(expect.objectContaining({
+        status: 'FAILED',
+        metadata: { voice: 'en-US-GuyNeural', character: 'wizard', error: 'TTS failed' }
+      }));
+    });
   });
+
 
   describe('getNarration', () => {
     it('should return COMPLETED and url if story has audio_url', async () => {
@@ -162,7 +323,7 @@ describe('AudioService', () => {
   });
 
   describe('synthesizeTts', () => {
-    it('should invoke narrate-story edge function', async () => {
+    it('should invoke narrate-story edge function if user has entitlement', async () => {
       const mockInvoke = jest.fn().mockResolvedValueOnce({
         data: { audioContent: 'base64audio' },
         error: null,
@@ -171,13 +332,29 @@ describe('AudioService', () => {
         functions: { invoke: mockInvoke },
       } as any);
 
-      const result = await service.synthesizeTts('hello', 'en', 'narrator');
+      mockSubscriptionsService.canAccessFeature.mockResolvedValueOnce({ allowed: true });
+
+      const result = await service.synthesizeTts('hello', 'en', 'narrator', undefined, 'user-1');
 
       expect(mockInvoke).toHaveBeenCalledWith('narrate-story', {
         body: { text: 'hello', language: 'en', character: 'narrator' },
         headers: {},
       });
       expect(result).toEqual({ audioContent: 'base64audio' });
+    });
+
+    it('should reject tts generation if user lacks AUDIO_NARRATION entitlement', async () => {
+      const mockInvoke = jest.fn();
+      jest.spyOn(supabaseService, 'getUserClient').mockReturnValue({
+        functions: { invoke: mockInvoke },
+      } as any);
+
+      mockSubscriptionsService.canAccessFeature.mockResolvedValueOnce({ allowed: false });
+
+      await expect(service.synthesizeTts('hello', 'en', 'narrator', undefined, 'user-1')).rejects.toThrow(ForbiddenException);
+
+      expect(mockSubscriptionsService.canAccessFeature).toHaveBeenCalledWith('user-1', 'AUDIO_NARRATION');
+      expect(mockInvoke).not.toHaveBeenCalled();
     });
   });
 });

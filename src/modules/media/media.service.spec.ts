@@ -25,8 +25,9 @@ describe('MediaService', () => {
   };
 
   const mockCreditsService = {
-    getBalance: jest.fn().mockResolvedValue({ balance: 100 }),
-    consumeCredits: jest.fn(),
+    getIllustrationBalance: jest.fn().mockResolvedValue({ balance: 100 }),
+    consumeIllustrationCredits: jest.fn(),
+    hasTransactionForReference: jest.fn().mockResolvedValue(true),
   };
 
   const mockUsageService = {
@@ -38,6 +39,11 @@ describe('MediaService', () => {
     checkLimit: jest
       .fn()
       .mockResolvedValue({ allowed: true, current: 0, limit: 20 }),
+  };
+
+  const mockJobDispatcher = {
+    dispatch: jest.fn().mockResolvedValue({ success: true, jobId: 'job-1' }),
+    registerHandler: jest.fn(),
   };
 
   beforeEach(async () => {
@@ -70,6 +76,7 @@ describe('MediaService', () => {
         { provide: CreditsService, useValue: mockCreditsService },
         { provide: UsageService, useValue: mockUsageService },
         { provide: SubscriptionsService, useValue: mockSubscriptionsService },
+        { provide: 'JobDispatcher', useValue: mockJobDispatcher },
       ],
     }).compile();
 
@@ -120,6 +127,36 @@ describe('MediaService', () => {
       expect(result).toEqual({ mediaId: 'media-1', status: 'PENDING' });
       expect(mockSupabaseClient.from).toHaveBeenCalledWith('story_media');
       expect(mockSupabaseClient.insert).toHaveBeenCalled();
+      expect(mockJobDispatcher.dispatch).toHaveBeenCalledWith('story-media', expect.objectContaining({
+        storyId: 'story-1',
+        mediaId: 'media-1',
+      }));
+    });
+
+    it('should throw ServiceUnavailableException if JobDispatcher is unavailable', async () => {
+      const serviceWithoutDispatcher = new MediaService(
+        { getUserClient: () => mockSupabaseClient } as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        {} as any,
+        undefined,
+        undefined,
+      );
+
+      mockSupabaseClient.maybeSingle.mockResolvedValueOnce({
+        data: { id: 'story-1' },
+        error: null,
+      });
+      mockSupabaseClient.single.mockResolvedValueOnce({
+        data: { id: 'media-1' },
+        error: null,
+      });
+
+      await expect(
+        serviceWithoutDispatcher.createMediaRequest('story-1', 'ILLUSTRATION'),
+      ).rejects.toThrow('Job dispatcher is unavailable');
     });
   });
 
@@ -172,7 +209,7 @@ describe('MediaService', () => {
           provider: 'google',
         }),
       );
-      expect(mockCreditsService.consumeCredits).toHaveBeenCalled();
+      expect(mockCreditsService.consumeIllustrationCredits).toHaveBeenCalled();
     });
 
     it('should allow admin user on free plan with 0 credits without deducting credits', async () => {
@@ -193,7 +230,7 @@ describe('MediaService', () => {
         current: 20,
         limit: 20,
       });
-      mockCreditsService.getBalance.mockResolvedValueOnce({ balance: 0 });
+      mockCreditsService.getIllustrationBalance.mockResolvedValueOnce({ balance: 0 });
 
       mockSupabaseClient.maybeSingle.mockResolvedValueOnce({
         data: { id: 'story-1', user_id: 'admin-1' },
@@ -212,7 +249,7 @@ describe('MediaService', () => {
 
       expect(result).toEqual({ storyId: 'story-1', status: 'GENERATING' });
       // Credits should NOT be consumed for admin
-      expect(mockCreditsService.consumeCredits).not.toHaveBeenCalled();
+      expect(mockCreditsService.consumeIllustrationCredits).not.toHaveBeenCalled();
       // Usage tracking still happens
       expect(mockUsageService.trackUsage).toHaveBeenCalled();
     });
@@ -266,7 +303,7 @@ describe('MediaService', () => {
         current: 0,
         limit: 20,
       });
-      mockCreditsService.getBalance.mockResolvedValueOnce({ balance: 0 });
+      mockCreditsService.getIllustrationBalance.mockResolvedValueOnce({ balance: 0 });
 
       await expect(
         service.createIllustrationJob('story-1', nonAdminUser),
@@ -294,7 +331,35 @@ describe('MediaService', () => {
 
       expect(result).toEqual({ storyId: 'story-1', status: 'GENERATING' });
       expect(mockSupabaseClient.insert).not.toHaveBeenCalled();
-      expect(mockCreditsService.consumeCredits).not.toHaveBeenCalled();
+      expect(mockCreditsService.consumeIllustrationCredits).not.toHaveBeenCalled();
+    });
+
+    it('should re-dispatch existing PENDING job and return GENERATING without double charging', async () => {
+      mockSupabaseClient.maybeSingle.mockResolvedValueOnce({
+        data: { id: 'story-1', user_id: 'user-1' },
+        error: null,
+      });
+
+      jest.spyOn(service, 'getMediaForStory').mockResolvedValueOnce([
+        {
+          id: 'media-pending-1',
+          type: 'ILLUSTRATION',
+          status: 'PENDING',
+          provider: 'google',
+          created_at: '',
+          metadata: {},
+        },
+      ]);
+
+      const result = await service.createIllustrationJob('story-1', 'user-1');
+
+      expect(result).toEqual({ storyId: 'story-1', status: 'GENERATING' });
+      expect(mockJobDispatcher.dispatch).toHaveBeenCalledWith('illustration-job', expect.objectContaining({
+        storyId: 'story-1',
+        mediaId: 'media-pending-1',
+        userId: 'user-1',
+      }));
+      expect(mockCreditsService.consumeIllustrationCredits).not.toHaveBeenCalled();
     });
 
     it('should still enforce story ownership check for admin user', async () => {

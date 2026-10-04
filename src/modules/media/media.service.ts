@@ -6,6 +6,7 @@ import {
   HttpStatus,
   Optional,
   Inject,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import { SupabaseService } from '../../supabase/supabase.service.js';
 import { MediaGateway, MediaType } from './gateway/media.gateway.js';
@@ -22,6 +23,7 @@ import { SubscriptionsService } from '../subscriptions/subscriptions.service.js'
 import type { UserContext } from '../rbac/interfaces/user-context.interface.js';
 import { Role } from '../rbac/enums/role.enum.js';
 import { IllustrationProviderFactory } from './providers/illustration-provider.factory.js';
+import { JobDispatcher } from '../../common/jobs/job.interface.js';
 
 @Injectable()
 export class MediaService {
@@ -37,7 +39,32 @@ export class MediaService {
     @Optional()
     @Inject(IllustrationProviderFactory)
     private readonly illustrationProviderFactory?: IllustrationProviderFactory,
+    @Optional()
+    @Inject('JobDispatcher')
+    private readonly jobDispatcher?: any,
   ) {}
+
+  private async dispatchIllustrationJob(
+    storyId: string,
+    mediaId: string,
+    userId: string,
+    options: { retryFailedOnly?: boolean; pageNumber?: number } = {},
+  ): Promise<void> {
+    if (this.jobDispatcher) {
+      await this.jobDispatcher.dispatch('illustration-job', {
+        storyId,
+        mediaId,
+        userId,
+        retryFailedOnly: options.retryFailedOnly === true,
+        ...(options.pageNumber !== undefined ? { pageNumber: options.pageNumber } : {}),
+      });
+    } else {
+      this.logger.error(
+        `[ILLUSTRATION:${storyId}] JobDispatcher is missing. Direct API execution is disabled.`,
+      );
+      throw new ServiceUnavailableException('Job dispatcher is unavailable');
+    }
+  }
 
   private resolveUser(userOrId: UserContext | string | undefined): {
     userId: string;
@@ -115,14 +142,20 @@ export class MediaService {
       throw new Error('Failed to create media request');
     }
 
-    // 3. Fire-and-forget generation
-    void this.processMediaGeneration(
-      requestId,
-      mediaRecord.id,
-      storyId,
-      type,
-      metadata,
-    );
+    // 3. Producer-only job dispatching
+    if (this.jobDispatcher) {
+      await this.jobDispatcher.dispatch('story-media', {
+        storyId,
+        mediaId: mediaRecord.id,
+        type,
+        metadata,
+      });
+    } else {
+      this.logger.error(
+        `[REQ:${requestId}] JobDispatcher is missing. Direct API execution is disabled.`,
+      );
+      throw new ServiceUnavailableException('Job dispatcher is unavailable');
+    }
 
     return {
       mediaId: mediaRecord.id,
@@ -171,10 +204,10 @@ export class MediaService {
         `[REQ:${requestId}] Background generation failed`,
         error,
       );
-      // Set to FAILED
+      const reason = error?.message || 'Media generation failed';
       await supabase
         .from('story_media')
-        .update({ status: 'FAILED' })
+        .update({ status: 'FAILED', failure_reason: reason })
         .eq('id', mediaId);
     }
   }
@@ -221,6 +254,26 @@ export class MediaService {
         this.logger.log(
           `[REQ:${requestId}] Illustration job already exists for story ${storyId} with status ${existingIllustrationJob.status}. Skipping duplicate creation.`,
         );
+        if (existingIllustrationJob.status === 'PENDING') {
+          if (!isAdmin) {
+            const hasPaid = await this.creditsService.hasTransactionForReference(
+              userId,
+              existingIllustrationJob.id,
+            );
+            if (!hasPaid) {
+              this.logger.log(
+                `[REQ:${requestId}] Existing PENDING record ${existingIllustrationJob.id} has no credit transaction. Deducting credits now.`,
+              );
+              await this.creditsService.consumeIllustrationCredits(
+                userId,
+                CREDIT_COSTS.ILLUSTRATION_GENERATION,
+                TRANSACTION_TYPES.ILLUSTRATION_GENERATION,
+                existingIllustrationJob.id,
+              );
+            }
+          }
+          await this.dispatchIllustrationJob(storyId, existingIllustrationJob.id, userId);
+        }
         return {
           storyId,
           status:
@@ -235,21 +288,28 @@ export class MediaService {
           `[REQ:${requestId}] Existing illustration job for story ${storyId} is FAILED. Reusing record ${existingIllustrationJob.id} without double-charging.`,
         );
         const supabase = this.supabaseService.getUserClient();
-        await supabase
+        const { error: updateError } = await supabase
           .from('story_media')
           .update({ status: 'PENDING' })
           .eq('id', existingIllustrationJob.id);
 
-        void this.processMediaGeneration(
-          requestId,
-          existingIllustrationJob.id,
-          storyId,
-          'ILLUSTRATION',
-          {
-            ...(existingIllustrationJob.metadata as Record<string, any>),
-            retryFailedOnly: true,
-          },
-        );
+        if (updateError) {
+          this.logger.error(
+            `[REQ:${requestId}] Failed to update status to PENDING for retry`,
+            updateError,
+          );
+          throw new HttpException(
+            {
+              code: 'MEDIA_UPDATE_FAILED',
+              message: `Failed to update media status: ${updateError.message}`,
+            },
+            HttpStatus.INTERNAL_SERVER_ERROR,
+          );
+        }
+
+        await this.dispatchIllustrationJob(storyId, existingIllustrationJob.id, userId, {
+          retryFailedOnly: true,
+        });
 
         return {
           storyId,
@@ -282,7 +342,7 @@ export class MediaService {
       }
 
       // 0. Check balance
-      const { balance } = await this.creditsService.getBalance(userId);
+      const { balance } = await this.creditsService.getIllustrationBalance(userId);
       if (balance < CREDIT_COSTS.ILLUSTRATION_GENERATION) {
         throw new HttpException(
           {
@@ -337,7 +397,7 @@ export class MediaService {
 
     // Deduct credits only for non-admin users
     if (!isAdmin) {
-      await this.creditsService.consumeCredits(
+      await this.creditsService.consumeIllustrationCredits(
         userId,
         CREDIT_COSTS.ILLUSTRATION_GENERATION,
         TRANSACTION_TYPES.ILLUSTRATION_GENERATION,
@@ -351,14 +411,8 @@ export class MediaService {
       mediaRecord.id,
     );
 
-    // 3. Call IllustrationService (fire-and-forget for MVP)
-    void this.processMediaGeneration(
-      requestId,
-      mediaRecord.id,
-      storyId,
-      'ILLUSTRATION',
-      {},
-    );
+    // 3. Producer-only job dispatch
+    await this.dispatchIllustrationJob(storyId, mediaRecord.id, userId);
 
     return {
       storyId,
@@ -430,11 +484,13 @@ export class MediaService {
     const supabase = this.supabaseService.getUserClient();
 
     // 1. Check story_requests table
-    const { data: requestStory } = await supabase
+    const reqRes = await supabase
       .from('story_requests')
       .select('id, user_id')
       .eq('id', storyId)
       .maybeSingle();
+
+    const requestStory = reqRes?.data;
 
     if (requestStory) {
       if (requestStory.user_id !== userId) {
@@ -444,11 +500,13 @@ export class MediaService {
     }
 
     // 2. Check ai_story_history table
-    const { data: legacyStory } = await supabase
+    const histRes = await supabase
       .from('ai_story_history')
       .select('id, user_id')
       .eq('id', storyId)
       .maybeSingle();
+
+    const legacyStory = histRes?.data;
 
     if (legacyStory) {
       if (legacyStory.user_id && legacyStory.user_id !== userId) {
@@ -500,17 +558,10 @@ export class MediaService {
       throw new Error('Failed to start retry job');
     }
 
-    // 3. Trigger generation with retry flag
-    void this.processMediaGeneration(
-      requestId,
-      illustrationJob.id,
-      storyId,
-      'ILLUSTRATION',
-      {
-        ...(illustrationJob.metadata as Record<string, any>),
-        retryFailedOnly: true,
-      },
-    );
+    // 3. Dispatch job for retry
+    await this.dispatchIllustrationJob(storyId, illustrationJob.id, userId, {
+      retryFailedOnly: true,
+    });
 
     return {
       storyId,
@@ -576,17 +627,10 @@ export class MediaService {
       throw new Error('Failed to start regeneration job');
     }
 
-    // 3. Trigger generation with regeneratePage flag
-    void this.processMediaGeneration(
-      requestId,
-      illustrationJob.id,
-      storyId,
-      'ILLUSTRATION',
-      {
-        ...(illustrationJob.metadata as Record<string, any>),
-        regeneratePage: pageNumber,
-      },
-    );
+    // 3. Dispatch job for page regeneration
+    await this.dispatchIllustrationJob(storyId, illustrationJob.id, userId, {
+      pageNumber,
+    });
 
     return {
       storyId,
